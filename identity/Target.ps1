@@ -104,7 +104,7 @@ function Invoke-LeafTargetGraph {
         Method = $Method
         Uri = 'https://graph.microsoft.com' + $Path
         OutputType = 'PSObject'
-        Headers = @{ 'Accept-Language' = '0' }
+        Headers = @{ 'Accept-Language' = 'en-US' }
         ErrorAction = 'Stop'
     }
     if ($Body) { $parameters.Body = $Body | ConvertTo-Json -Depth 20 -Compress; $parameters.ContentType = 'application/json' }
@@ -168,5 +168,19 @@ function Test-LeafTargetGuards {
         try { Assert-LeafTargetContext $settings $wrong } catch { $rejected = $true }
         if (-not $rejected) { throw 'A wrong target context was accepted.' }
     }
+    & {
+        param($FixtureSettings)
+        $fixtureContext = [pscustomobject]@{ Tenant = @{ Id = $FixtureSettings.TARGET_TENANT_ID }; Subscription = @{ Id = $FixtureSettings.TARGET_SUBSCRIPTION_ID } }
+        $observed = @{ Calls = 0 }
+        function Get-AzContext { return $fixtureContext }
+        function Invoke-MgGraphRequest {
+            param($Method, $Uri, $OutputType, $Headers, $ErrorAction)
+            if ($Method -cne 'GET' -or $Uri -cne 'https://graph.microsoft.com/v1.0/organization?$select=id' -or $OutputType -cne 'PSObject' -or $Headers['Accept-Language'] -cne 'en-US' -or $ErrorAction -cne 'Stop') { throw 'The target Graph GET request or language header differs.' }
+            $observed.Calls++
+            return [pscustomobject]@{ value = @([pscustomobject]@{ id = $FixtureSettings.TARGET_TENANT_ID }) }
+        }
+        $response = Invoke-LeafTargetGraph -Settings $FixtureSettings -Path '/v1.0/organization?$select=id'
+        if ($observed.Calls -ne 1 -or @($response.value).Count -ne 1 -or $response.value[0].id -cne $FixtureSettings.TARGET_TENANT_ID) { throw 'The actual target Graph transport fixture failed.' }
+    } $settings
     return 'PASS: private-input parsing and wrong-target guards; no tenant access.'
 }
