@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "logicalKey": "avd.demo.desktop-images",
+  "workload": "avd",
+  "location": "swedencentral",
+  "regionCode": "swc",
+  "vmSize": "Standard_D2s_v5",
+  "diskSizeGiB": 128,
+  "storageType": "StandardSSD_LRS",
+  "joinToAd": false,
+  "createImageObject": true,
+  "powerOnAfterCapture": false,
+  "galleryReplicaCount": 1,
+  "securityProfile": {
+    "securityType": "TrustedLaunch",
+    "secureBootEnabled": true,
+    "vTpmEnabled": true
+  },
+  "tags": {
+    "project": "LeafIT",
+    "workload": "avd",
+    "managed-by": "nerdio",
+    "owner": "cloud-endpoint",
+    "source-key": "avd.demo.desktop-images"
+  },
+  "images": [
+    {
+      "logicalKey": "base",
+      "nameComponent": "base",
+      "description": "Windows 11 25H2 multi-session base demo image",
+      "publisher": "MicrosoftWindowsDesktop",
+      "offer": "windows-11",
+      "sku": "win11-25h2-avd"
+    },
+    {
+      "logicalKey": "m365",
+      "nameComponent": "m365",
+      "description": "Windows 11 25H2 multi-session demo image with Microsoft 365 Apps",
+      "publisher": "MicrosoftWindowsDesktop",
+      "offer": "office-365",
+      "sku": "win11-25h2-avd-m365"
+    }
+  ]
+}
