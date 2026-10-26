@@ -43,6 +43,18 @@ function Assert-LeafAvdGraphContext {
     if (-not $Context -or $Context.TenantId -ine $Settings.TARGET_TENANT_ID -or $Context.ClientId -ine '14d82eec-204b-4c2f-b7e8-296a70dab67e' -or [string]$Context.AuthType -cne 'Delegated' -or [string]$Context.TokenCredentialType -cnotin @('DeviceCode','InteractiveBrowser') -or [string]$Context.ContextScope -cnotin @('Process','CurrentUser')) { throw 'BlockedExistingNativeDelegatedGraphContextRequired' }
 }
 
+function Get-LeafAvdProfileRequestStatus {
+    param([bool]$Present, [AllowNull()][string]$Text)
+    if (-not $Present) { return 'UnknownProfileStorageIntentNotFound' }
+    if ([string]::IsNullOrWhiteSpace($Text)) { return 'UnknownProfileStorageIntentUnreadable' }
+    try {
+        $document = ConvertFrom-Json -InputObject $Text -AsHashtable -DateKind String
+        if ($document -isnot [Collections.IDictionary] -or $document['schemaVersion'] -ne 1 -or $document['phase'] -isnot [string]) { return 'UnknownProfileStorageIntentUnreadable' }
+        if ($document['phase'] -ceq 'SubmissionPending' -or ($document['unknownOutcomeMustNotReplay'] -is [bool] -and $document['unknownOutcomeMustNotReplay'])) { return 'BlockedProfileStorageOutcomeUnknownDoNotReplay' }
+        return 'UnknownProfileStorageOutcomeRequiresOwnerVerification'
+    } catch { return 'UnknownProfileStorageIntentUnreadable' }
+}
+
 function Get-LeafAvdHash {
     param([string]$Text)
     return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text)))
@@ -126,7 +138,7 @@ function Get-LeafAvdHostPoolStatus {
 }
 
 function Get-LeafAvdReadiness {
-    $report = [ordered]@{ Status = 'BlockedWorkloadGatesUnverified'; Sources = [ordered]@{}; Target = 'UnknownNotRead'; Graph = 'UnknownNotRead'; Subscription = 'UnknownNotRead'; Provider = 'UnknownNotRead'; ImageEvidence = 'UnknownNotRead'; Images = [ordered]@{ base = 'UnknownNotRead'; m365 = 'UnknownNotRead' }; ResourceGroup = 'UnknownTargetBoundGroup'; AvdResources = [ordered]@{ workspaces = 'UnknownTargetBoundGroup'; applicationGroups = 'UnknownTargetBoundGroup'; hostPools = 'UnknownTargetBoundGroup' }; Nerdio = 'UnknownNotRead'; FullWorkloadAcceptance = $false; MutationRequests = 0 }
+    $report = [ordered]@{ Status = 'BlockedWorkloadGatesUnverified'; Sources = [ordered]@{}; ProfileStorageRequest = 'UnknownNotRead'; Target = 'UnknownNotRead'; Graph = 'UnknownNotRead'; Subscription = 'UnknownNotRead'; Provider = 'UnknownNotRead'; ImageEvidence = 'UnknownNotRead'; Images = [ordered]@{ base = 'UnknownNotRead'; m365 = 'UnknownNotRead' }; ResourceGroup = 'UnknownTargetBoundGroup'; AvdResources = [ordered]@{ workspaces = 'UnknownTargetBoundGroup'; applicationGroups = 'UnknownTargetBoundGroup'; hostPools = 'UnknownTargetBoundGroup' }; Nerdio = 'UnknownNotRead'; FullWorkloadAcceptance = $false; MutationRequests = 0 }
     $report.UnverifiedGates = @('ExactPreviewOwnershipSpendingAndExecutionApproval','NativeNerdioEntitlementHardeningAndWriteInterface','HybridIdentityPilotRightsAndLicensing','NetworkProfileAuthenticationIsolationAndProtection','HostsApplicationsClientPowerRecoveryAndCleanTenantAcceptance')
     foreach ($file in @('avd-pilot.json','avd-hostpool.json','avd-profile-storage.json','permissions.json','Deploy-AvdWorkspace.ps1','Deploy-AvdHostPool.ps1','Initialize-RestApi.ps1')) {
         try {
@@ -136,6 +148,12 @@ function Get-LeafAvdReadiness {
             $report.Sources[$file] = Get-LeafAvdSourceStatus $present $text -Script:($file.EndsWith('.ps1'))
         } catch { $report.Sources[$file] = 'UnknownSourceUnreadable' }
     }
+    try {
+        $profileIntentPath = Join-Path $repo 'private/avd/profile-storage-state.json'
+        $profileIntentPresent = Test-Path -LiteralPath $profileIntentPath -PathType Leaf
+        $profileIntentText = if ($profileIntentPresent) { [IO.File]::ReadAllText($profileIntentPath) } else { $null }
+        $report.ProfileStorageRequest = Get-LeafAvdProfileRequestStatus $profileIntentPresent $profileIntentText
+    } catch { $report.ProfileStorageRequest = 'UnknownProfileStorageIntentUnreadable' }
     try {
         $settings = Read-LeafPrivateTarget $repo 2>$null
         Assert-LeafTargetContext $settings (Get-AzContext)
@@ -189,6 +207,19 @@ function Get-LeafAvdReadiness {
 
 if ($CheckOnly) {
     $null = Test-LeafTargetGuards
+    foreach ($fixture in @(
+        @($false,$null,'UnknownProfileStorageIntentNotFound'),
+        @($true,'','UnknownProfileStorageIntentUnreadable'),
+        @($true,'{','UnknownProfileStorageIntentUnreadable'),
+        @($true,'[]','UnknownProfileStorageIntentUnreadable'),
+        @($true,'{}','UnknownProfileStorageIntentUnreadable'),
+        @($true,'{"schemaVersion":1,"phase":"SubmissionPending","actualSubmitObserved":false}','BlockedProfileStorageOutcomeUnknownDoNotReplay'),
+        @($true,'{"schemaVersion":1,"phase":"SubmissionPending","unknownOutcomeMustNotReplay":false}','BlockedProfileStorageOutcomeUnknownDoNotReplay'),
+        @($true,'{"schemaVersion":1,"phase":"Prepared","unknownOutcomeMustNotReplay":true}','BlockedProfileStorageOutcomeUnknownDoNotReplay'),
+        @($true,'{"schemaVersion":1,"phase":"Verified"}','UnknownProfileStorageOutcomeRequiresOwnerVerification')
+    )) {
+        if ((Get-LeafAvdProfileRequestStatus $fixture[0] $fixture[1]) -cne $fixture[2]) { throw 'OfflineProfileStorageUncertaintyFixtureFailed' }
+    }
     foreach ($fixture in @(@($false,$null,'BlockedMissingSource'), @($true,'  ','BlockedEmptySource'), @($true,'{','BlockedInvalidSourceSyntax'), @($true,'{}','BlockedInvalidJsonShape'), @($true,'null','BlockedInvalidJsonShape'), @($true,'[]','BlockedInvalidJsonShape'), @($true,'{"schemaVersion":1}','ReadySourceSyntaxOnly'))) {
         if ((Get-LeafAvdSourceStatus $fixture[0] $fixture[1]) -cne $fixture[2]) { throw 'OfflineSourceFixtureFailed' }
     }
