@@ -19,7 +19,6 @@
   "share": {
     "name": "profiles",
     "enabledProtocols": "SMB",
-    "accessTier": "Premium",
     "shareQuota": 100,
     "provisionedIops": 3000,
     "provisionedBandwidthMibps": 100

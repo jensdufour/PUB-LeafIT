@@ -8,6 +8,8 @@ Preview requires -StorageAccountName. Initial creation requires -Apply -Operator
 -CheckOnly uses synthetic in-memory callbacks without private inputs or native commands.
 AccountSubmissionPending, AccountVerified and ShareSubmissionPending never resume Apply.
 Only complete owned readback can reconcile them through Verify. No rollback is attempted.
+-RecoverRejectedShare requires the original preview/rejection hashes, -OperatorApproved,
+frozen originals and an exact repaired-source review; it permits one corrected Share only.
 #>
 [CmdletBinding(PositionalBinding = $false)]
 param(
@@ -16,7 +18,9 @@ param(
     [switch]$OperatorApproved,
     [string]$PreviewSha256,
     [switch]$Verify,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$RecoverRejectedShare,
+    [string]$RejectionSha256
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +65,7 @@ function Assert-LeafProfileDefinition {
             minimumTlsVersion = 'TLS1_2'; defaultAction = 'Deny'; bypass = 'None'
             directoryServiceOptions = 'None'; defaultSharePermission = 'None'
         }
-        share = @{ name = 'profiles'; enabledProtocols = 'SMB'; accessTier = 'Premium'; shareQuota = 100; provisionedIops = 3000; provisionedBandwidthMibps = 100 }
+        share = @{ name = 'profiles'; enabledProtocols = 'SMB'; shareQuota = 100; provisionedIops = 3000; provisionedBandwidthMibps = 100 }
         tags = @{ project = 'LeafIT'; workload = 'avd'; owner = 'cloud-endpoint'; 'managed-by' = 'azure-cli'; 'source-key' = 'avd.profile-storage.cli' }
         nmeOwnership = 'LinkingMetadataOnly'; fullWorkloadAcceptance = $false
     }
@@ -158,6 +162,7 @@ function Get-LeafProfileAccountProof {
 function Get-LeafProfileShareProof {
     param($Plan, $Share)
     if ($Share -isnot [Collections.IDictionary] -or $Share.id -ine $Plan.shareId -or $Share.name -cne 'profiles' -or $Share.type -ine 'Microsoft.Storage/storageAccounts/fileServices/shares' -or $Share.snapshotTime -or $Share.deletedTime -or $Share.deleted -eq $true -or $Share.isDeleted -eq $true) { throw 'ShareIdentityRejected' }
+    if ($null -ne $Share.accessTier -and $Share.accessTier -cne 'Premium') { throw 'ShareMediaTierRejected' }
     foreach ($entry in $Plan.definition.share.GetEnumerator()) {
         if (-not (Test-LeafProfileEqual $Share[$entry.Key] $entry.Value)) { throw 'ShareProvisioningRejected' }
     }
@@ -285,6 +290,201 @@ function Invoke-LeafProfileLifecycle {
     [pscustomobject]@{ Succeeded = $true; Mode = $(if ($Runtime.MutationRequests) { 'Verified' } else { 'NoChange' }); Phase = 'Verified'; AzureChangesMade = $Runtime.MutationRequests; MutationRequests = $Runtime.MutationRequests; ReconciledPending = $reconciled; OriginalGroupPreserved = $true; LegacyIntentPreserved = $true; FullWorkloadAcceptance = $false; NmeLinkPerformed = $false }
 }
 
+function Get-LeafProfileJournalBytes {
+    param($Value)
+    return ,([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Value -Depth 12 -Compress -WarningAction Stop)))
+}
+
+function Read-LeafProfileJsonBytes {
+    param([byte[]]$Bytes)
+    return ,(ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($Bytes).TrimStart([char]0xFEFF)) -AsHashtable -NoEnumerate -DateKind String)
+}
+
+function Assert-LeafProfileRecoveryJournalUpdate {
+    param($Current, $Next)
+    Assert-LeafProfileRecoveryKeys $Next @('schemaVersion', 'owner', 'nonce', 'phase', 'rejectionSha256', 'reviewSha256', 'archiveSha256', 'originalPreviewSha256', 'originalStateSha256', 'correctedPreviewSha256', 'migratedStateSha256', 'accountReadbackSha256', 'rejectedEventSha256', 'finalStateSha256', 'verificationFileSha256')
+    if ($null -eq $Current) {
+        if ($Next.schemaVersion -ne 1 -or $Next.owner -cne 'avd.profile-storage.cli' -or [string]$Next.nonce -cnotmatch '^[a-f0-9]{32}$' -or $Next.phase -cne 'RecoveryIntentRecorded' -or $Next.finalStateSha256 -cne '' -or $Next.verificationFileSha256 -cne '') { throw 'NewRecoveryIntentRequired' }
+        Assert-LeafProfileRecoveryKeys $Next.archiveSha256 @('controller', 'definition', 'preview', 'state', 'approval')
+        foreach ($digest in @($Next.rejectionSha256, $Next.reviewSha256, $Next.originalPreviewSha256, $Next.originalStateSha256, $Next.correctedPreviewSha256, $Next.migratedStateSha256, $Next.accountReadbackSha256, $Next.rejectedEventSha256) + @($Next.archiveSha256.Values)) {
+            if ([string]$digest -cnotmatch '^[A-F0-9]{64}$') { throw 'RecoveryIntentDigestRejected' }
+        }
+        return
+    }
+    if (($Current.phase -cne 'RecoveryIntentRecorded' -or $Next.phase -cne 'CorrectedShareSubmissionPending') -and ($Current.phase -cne 'CorrectedShareSubmissionPending' -or $Next.phase -cne 'Verified')) { throw 'RecoveryJournalCannotReplay' }
+    $before = Copy-LeafProfileValue $Current; $after = Copy-LeafProfileValue $Next
+    $null = $before.Remove('phase'); $null = $after.Remove('phase')
+    if ($Next.phase -ceq 'Verified') {
+        foreach ($field in @('finalStateSha256', 'verificationFileSha256')) {
+            if ([string]$Next[$field] -cnotmatch '^[A-F0-9]{64}$' -or $Current[$field] -cne '') { throw 'DurableRecoveryCompletionHashesRequired' }
+            $null = $before.Remove($field); $null = $after.Remove($field)
+        }
+    }
+    if (-not (Test-LeafProfileEqual $before $after)) { throw 'ImmutableRecoveryIntentChanged' }
+}
+
+function Assert-LeafProfileRecoveryKeys {
+    param($Value, [string[]]$Keys)
+    if ($Value -isnot [Collections.IDictionary] -or $Value.Count -ne $Keys.Count -or @($Value.Keys | Where-Object { $_ -cnotin $Keys }).Count) { throw 'RecoveryEvidenceFrameRejected' }
+}
+
+function Assert-LeafProfileActivityFrame {
+    param($Plan, $ActivityEvent)
+    $required = @('resourceId', 'eventTimestamp', 'operationName', 'status', 'subStatus', 'correlationId')
+    $optional = @('category', 'id', 'resourceGroup', 'submissionTimestamp')
+    if ($ActivityEvent -isnot [Collections.IDictionary] -or @($required | Where-Object { -not $ActivityEvent.Contains($_) }).Count -or @($ActivityEvent.Keys | Where-Object { $_ -cnotin ($required + $optional) }).Count) { throw 'SelectedActivityMetadataRequired' }
+    if ($ActivityEvent.Contains('resourceGroup') -and $ActivityEvent.resourceGroup -cne $Plan.resourceGroupName) { throw 'ActivityGroupMetadataRejected' }
+    if ($ActivityEvent.Contains('id') -and ($ActivityEvent.id -isnot [string] -or -not $ActivityEvent.id.StartsWith(('/subscriptions/' + $Plan.target.subscriptionId + '/'), [StringComparison]::OrdinalIgnoreCase) -or $ActivityEvent.id.Contains('?') -or $ActivityEvent.id.Contains('#'))) { throw 'ActivityIdentifierMetadataRejected' }
+    if ($ActivityEvent.Contains('category') -and ($ActivityEvent.category -isnot [Collections.IDictionary] -or $ActivityEvent.category.value -cne 'Administrative' -or @($ActivityEvent.category.Keys | Where-Object { $_ -cnotin @('value', 'localizedValue') }).Count)) { throw 'ActivityCategoryMetadataRejected' }
+    if ($ActivityEvent.Contains('submissionTimestamp')) {
+        $submittedAt = [DateTimeOffset]::MinValue
+        if ($ActivityEvent.submissionTimestamp -cne '0001-01-01T00:00:00' -and -not [DateTimeOffset]::TryParse([string]$ActivityEvent.submissionTimestamp, [ref]$submittedAt)) { throw 'ActivityTimestampMetadataRejected' }
+    }
+}
+
+function Assert-LeafProfileRejectedEvent {
+    param($Plan, $FailureEvent)
+    Assert-LeafProfileActivityFrame $Plan $FailureEvent
+    foreach ($field in @('operationName', 'status', 'subStatus')) {
+        if ($FailureEvent[$field] -isnot [Collections.IDictionary] -or @($FailureEvent[$field].Keys | Where-Object { $_ -cnotin @('value', 'localizedValue') }).Count) { throw 'RejectedEventShapeRequired' }
+    }
+    $timestamp = [DateTimeOffset]::MinValue; $correlation = [guid]::Empty
+    if ($FailureEvent.resourceId -cne $Plan.shareId -or $FailureEvent.operationName.value -cne 'Microsoft.Storage/storageAccounts/fileServices/shares/write' -or $FailureEvent.status.value -cne 'Failed' -or $FailureEvent.subStatus.value -cne 'BadRequest' -or -not [DateTimeOffset]::TryParse([string]$FailureEvent.eventTimestamp, [ref]$timestamp) -or -not [guid]::TryParse([string]$FailureEvent.correlationId, [ref]$correlation) -or $correlation -eq [guid]::Empty) { throw 'ExactTerminalRejectedShareRequired' }
+}
+
+function Assert-LeafProfileRejectedActivity {
+    param($Plan, $RecordedEvent, $Events)
+    Assert-LeafProfileRejectedEvent $Plan $RecordedEvent
+    if ($Events -isnot [array] -or $Events.Count -eq 0 -or $Events.Count -ge 10) { throw 'CompleteSelectedActivityRequired' }
+    $failures = 0
+    foreach ($activityEvent in $Events) {
+        Assert-LeafProfileActivityFrame $Plan $activityEvent
+        if ($activityEvent.resourceId -cne $Plan.shareId -or $activityEvent.operationName.value -cne $RecordedEvent.operationName.value -or $activityEvent.correlationId -cne $RecordedEvent.correlationId -or $activityEvent.status.value -cnotin @('Started', 'Accepted', 'InProgress', 'Failed')) { throw 'AmbiguousOrSuccessfulShareActivity' }
+        if ($activityEvent.status.value -ceq 'Failed') {
+            Assert-LeafProfileRejectedEvent $Plan $activityEvent
+            if (-not (Test-LeafProfileEqual $activityEvent $RecordedEvent)) { throw 'OriginalRejectedEventChanged' }
+            $failures++
+        }
+    }
+    if ($failures -ne 1) { throw 'OneOriginalTerminalFailureRequired' }
+}
+
+function Get-LeafProfileRecoveryBinding {
+    param($Bundle, $Context, [string]$OriginalPreviewHash, [string]$RejectionHash)
+    foreach ($kind in @('Preview', 'State', 'Approval', 'Rejection', 'Review')) {
+        if ($null -eq $Bundle[$kind]) { throw 'OriginalRecoveryEvidenceMissing' }
+    }
+    if ($null -ne $Bundle.Verification -or $OriginalPreviewHash -cnotmatch '^[A-F0-9]{64}$' -or $RejectionHash -cnotmatch '^[A-F0-9]{64}$' -or (Get-LeafProfileHash ([byte[]]$Bundle.Rejection)) -cne $RejectionHash -or (Get-LeafProfileHash ([byte[]]$Bundle.Preview)) -cne $OriginalPreviewHash) { throw 'OriginalRecoveryBytesChanged' }
+    $rejection = Read-LeafProfileJsonBytes ([byte[]]$Bundle.Rejection)
+    Assert-LeafProfileRecoveryKeys $rejection @('schemaVersion', 'status', 'scope', 'owner', 'nonce', 'previewSha256', 'stateSha256', 'nativeFailure', 'nativeErrorCode', 'archives', 'oldNmeIntentSha256', 'envSha256', 'correctiveResourceScope', 'additionalAccountOrOtherResourceApproved', 'sourceCommit')
+    if ($rejection.schemaVersion -ne 1 -or $rejection.status -cne 'NativeShareCreateTerminalBadRequest' -or $rejection.scope -cne 'CorrectUnsupportedProvisionedV2AccessTierOnly' -or $rejection.owner -cne 'avd.profile-storage.cli' -or $rejection.nativeErrorCode -cne 'AccessTierNotSupported' -or $rejection.previewSha256 -cne $OriginalPreviewHash -or $rejection.correctiveResourceScope -cne 'SameOwnedAccountSameShareSameQuotaIopsBandwidthNoAccountRecreate' -or $rejection.additionalAccountOrOtherResourceApproved -isnot [bool] -or $rejection.additionalAccountOrOtherResourceApproved -or $rejection.sourceCommit -cne '45d4cff') { throw 'RejectedShareScopeNotProven' }
+    Assert-LeafProfileRecoveryKeys $rejection.archives @('controller', 'definition', 'preview', 'state', 'approval')
+    $decoded = @{}; $archiveHashes = [ordered]@{}
+    foreach ($kind in @('controller', 'definition', 'preview', 'state', 'approval')) {
+        $archive = $rejection.archives[$kind]
+        Assert-LeafProfileRecoveryKeys $archive @('sha256', 'base64')
+        if ([string]$archive.sha256 -cnotmatch '^[A-F0-9]{64}$' -or $archive.base64 -isnot [string]) { throw 'FrozenArchiveDigestRejected' }
+        $bytes = [Convert]::FromBase64String($archive.base64)
+        if ((Get-LeafProfileHash $bytes) -cne $archive.sha256) { throw 'FrozenArchiveBytesChanged' }
+        $archiveHashes[$kind] = $archive.sha256
+        if ($kind -cne 'controller') { $decoded[$kind] = Read-LeafProfileJsonBytes $bytes }
+        if ($kind -cin @('preview', 'state', 'approval')) {
+            $frame = switch ($kind) { 'preview' { 'Preview' } 'state' { 'State' } 'approval' { 'Approval' } }
+            if ([Convert]::ToBase64String([byte[]]$Bundle[$frame]) -cne $archive.base64 -or -not (Test-LeafProfileEqual $decoded[$kind] (Read-LeafProfileJsonBytes ([byte[]]$Bundle[$frame])))) { throw 'OriginalSavedFrameNotFrozenArchive' }
+        }
+    }
+    $original = $decoded.preview; $state = $decoded.state; $approval = $decoded.approval
+    if ($archiveHashes.preview -cne $OriginalPreviewHash -or $archiveHashes.state -cne $rejection.stateSha256 -or $archiveHashes.controller -cne $original.sources.controller -or $archiveHashes.definition -cne $original.sources.definition -or $original.nonce -cne $rejection.nonce -or -not (Test-LeafProfileEqual $original.definition $decoded.definition)) { throw 'FrozenSourcesOrFramesNotBound' }
+    Assert-LeafProfileState $state $original $OriginalPreviewHash
+    if ($null -eq $state -or $state.phase -cne 'ShareSubmissionPending' -or -not $state.accountCallCompleted -or $state.verificationSha256 -cne '') { throw 'OriginalVerifiedAccountCheckpointRequired' }
+    if ($approval.status -cne 'ExplicitlyApprovedSeparateCliAccountAndShare' -or $approval.separateAccountRiskExplicitlyAccepted -isnot [bool] -or -not $approval.separateAccountRiskExplicitlyAccepted -or $approval.approvedCloudCreates -ne 2 -or $approval.previewSha256 -cne $OriginalPreviewHash -or $approval.nonce -cne $original.nonce -or ($approval.Contains('storageAccountName') -and $approval.storageAccountName -cne $original.storageAccountName) -or $approval.storageAccountId -cne $original.storageAccountId -or $approval.shareId -cne $original.shareId -or -not (Test-LeafProfileEqual $approval.target $original.target)) { throw 'OriginalSeparateResourceApprovalRequired' }
+    $correctedDefinition = Copy-LeafProfileValue $decoded.definition
+    if ($correctedDefinition.share -isnot [Collections.IDictionary] -or -not $correctedDefinition.share.Contains('accessTier') -or $correctedDefinition.share.accessTier -cne 'Premium') { throw 'OnlyOriginalPremiumTierRemovalAllowed' }
+    $null = $correctedDefinition.share.Remove('accessTier')
+    Assert-LeafProfileDefinition $correctedDefinition
+    if (-not (Test-LeafProfileEqual $correctedDefinition $Context.definition) -or $rejection.envSha256 -cne $Context.envSha256 -or $rejection.oldNmeIntentSha256 -cne $Context.legacySha256) { throw 'CorrectiveDefinitionOrPrivateInputsChanged' }
+    Assert-LeafProfileRecoveryKeys $original.sources @('controller', 'definition', 'targetParser', 'journalSource', 'journalFunction')
+    foreach ($dependency in @('targetParser', 'journalSource', 'journalFunction')) {
+        if ($original.sources[$dependency] -cne $Context.sources[$dependency]) { throw 'OriginalSourceDependencyChanged' }
+    }
+    $review = Read-LeafProfileJsonBytes ([byte[]]$Bundle.Review)
+    Assert-LeafProfileRecoveryKeys $review @('schemaVersion', 'status', 'rejectionSha256', 'originalPreviewSha256', 'nonce', 'sources', 'definition', 'originalSameResourceScopeApproved', 'protectedAccountWriterUnchanged', 'nativeProcessUnchanged', 'targetPreservationReviewed')
+    if ($review.schemaVersion -ne 1 -or $review.status -cne 'ExplicitlyReviewedSameShareCorrection' -or $review.rejectionSha256 -cne $RejectionHash -or $review.originalPreviewSha256 -cne $OriginalPreviewHash -or $review.nonce -cne $original.nonce -or -not (Test-LeafProfileEqual $review.sources $Context.sources) -or -not (Test-LeafProfileEqual $review.definition $Context.definition)) { throw 'ExactRepairedSourcesReviewRequired' }
+    foreach ($flag in @('originalSameResourceScopeApproved', 'protectedAccountWriterUnchanged', 'nativeProcessUnchanged', 'targetPreservationReviewed')) {
+        if ($review[$flag] -isnot [bool] -or -not $review[$flag]) { throw 'ProtectedSourceAndScopeReviewRequired' }
+    }
+    $plan = Copy-LeafProfileValue $original
+    $plan.sources = Copy-LeafProfileValue $Context.sources; $plan.definition = $correctedDefinition
+    $hash = Get-LeafProfileHash (Get-LeafProfileJournalBytes $plan)
+    Assert-LeafProfileBinding $plan $Context $hash $hash $plan
+    Assert-LeafProfileRejectedEvent $plan $rejection.nativeFailure
+    $newState = Copy-LeafProfileValue $state; $newState.previewSha256 = $hash
+    return @{ plan = $plan; state = $newState; hash = $hash; stateHash = Get-LeafProfileHash (Get-LeafProfileJournalBytes $newState); originalState = $state; rejection = $rejection; reviewHash = Get-LeafProfileHash ([byte[]]$Bundle.Review); archiveHashes = $archiveHashes }
+}
+
+function Invoke-LeafProfileRejectedShareRecovery {
+    param([string]$OriginalPreviewHash, [string]$RejectionHash, $Io, $Runtime)
+    $bundle = & $Io.LoadRecovery $Io.Data
+    if ($null -ne $bundle.Recovery) {
+        $used = Read-LeafProfileJsonBytes ([byte[]]$bundle.Recovery)
+        if ($used.phase -ceq 'Verified') { throw 'CompletedRecoveryUseOrdinaryVerify' }
+        throw 'RecoveryAlreadyUsedMustNotReplay'
+    }
+    $null = & $Io.Check $null '' $Io.Data
+    $binding = Get-LeafProfileRecoveryBinding $bundle $Io.Data.context $OriginalPreviewHash $RejectionHash
+    $plan = $binding.plan; $hash = $binding.hash; $state = $binding.state
+    $checkpoint = $binding.originalState.accountReadbackSha256
+    $proof = Assert-LeafProfileModel $plan (& $Io.Read $plan $Io.Data) 'Account'
+    if ((Get-LeafProfileJsonHash $proof) -cne $checkpoint) { throw 'OriginalAccountCheckpointChanged' }
+    $null = Assert-LeafProfileRejectedActivity $plan $binding.rejection.nativeFailure (& $Io.ReadFailure $plan $Io.Data)
+    $null = & $Io.Check $null '' $Io.Data
+    $fresh = Get-LeafProfileRecoveryBinding (& $Io.LoadRecovery $Io.Data) $Io.Data.context $OriginalPreviewHash $RejectionHash
+    if (-not (Test-LeafProfileEqual $binding $fresh)) { throw 'RecoveryEvidenceChangedBeforeIntent' }
+    $journal = [ordered]@{
+        schemaVersion = 1; owner = $plan.owner; nonce = $plan.nonce; phase = 'RecoveryIntentRecorded'
+        rejectionSha256 = $RejectionHash; reviewSha256 = $binding.reviewHash; archiveSha256 = $binding.archiveHashes
+        originalPreviewSha256 = $OriginalPreviewHash; originalStateSha256 = $binding.rejection.stateSha256
+        correctedPreviewSha256 = $hash; migratedStateSha256 = $binding.stateHash
+        accountReadbackSha256 = $checkpoint; rejectedEventSha256 = Get-LeafProfileJsonHash $binding.rejection.nativeFailure
+        finalStateSha256 = ''; verificationFileSha256 = ''
+    }
+    $Runtime.Phase = $journal.phase; $Runtime.IntentRecorded = $true
+    $null = & $Io.Save 'Recovery' $journal $Io.Data
+    $null = & $Io.Check $null '' $Io.Data
+    $null = & $Io.Save 'Preview' $plan $Io.Data
+    if ($Io.Data.expected.Preview -cne $hash) { throw 'CorrectivePreviewBytesNotDurable' }
+    $Io.Data.savedPlan = Copy-LeafProfileValue $plan; $Io.Data.previewHash = $hash
+    $null = & $Io.Check $null '' $Io.Data
+    $null = & $Io.Save 'State' $state $Io.Data
+    if ($Io.Data.expected.State -cne $binding.stateHash) { throw 'MigratedOwnerStateBytesNotDurable' }
+    $null = & $Io.Check $plan $hash $Io.Data
+    $null = Assert-LeafProfileRejectedActivity $plan $binding.rejection.nativeFailure (& $Io.ReadFailure $plan $Io.Data)
+    $journal.phase = 'CorrectedShareSubmissionPending'; $Runtime.Phase = $journal.phase
+    $null = & $Io.Save 'Recovery' $journal $Io.Data
+    $null = & $Io.Check $plan $hash $Io.Data
+    $proof = Assert-LeafProfileModel $plan (& $Io.Read $plan $Io.Data) 'Account'
+    if ((Get-LeafProfileJsonHash $proof) -cne $checkpoint) { throw 'OriginalAccountCheckpointChanged' }
+    $null = & $Io.Check $plan $hash $Io.Data
+    $Runtime.MutationRequests++
+    $null = & $Io.Submit 'Share' $plan $Io.Data
+    $proof = Assert-LeafProfileModel $plan (& $Io.Read $plan $Io.Data) 'Complete'
+    if ((Get-LeafProfileJsonHash $proof.account) -cne $checkpoint) { throw 'OriginalAccountCheckpointChanged' }
+    $result = Invoke-LeafProfileLifecycle 'Verify' $plan $state $hash $Io $Runtime
+    $Runtime.Phase = 'CorrectedShareSubmissionPending'
+    $null = & $Io.Check $plan $hash $Io.Data
+    $durable = & $Io.LoadRecovery $Io.Data
+    $finalState = Read-LeafProfileJsonBytes ([byte[]]$durable.State)
+    $verification = Read-LeafProfileJsonBytes ([byte[]]$durable.Verification)
+    Assert-LeafProfileState $finalState $plan $hash
+    if ($finalState.phase -cne 'Verified' -or -not $finalState.accountCallCompleted -or $finalState.accountReadbackSha256 -cne $checkpoint -or $verification.accountReadbackSha256 -cne $checkpoint -or $verification.previewSha256 -cne $hash -or $finalState.verificationSha256 -cne (Get-LeafProfileJsonHash $verification) -or (Get-LeafProfileHash ([byte[]]$durable.State)) -cne $Io.Data.expected.State -or (Get-LeafProfileHash ([byte[]]$durable.Verification)) -cne $Io.Data.expected.Verification) { throw 'DurableCorrectedVerificationRequired' }
+    $journal.finalStateSha256 = $Io.Data.expected.State; $journal.verificationFileSha256 = $Io.Data.expected.Verification
+    $journal.phase = 'Verified'
+    $null = & $Io.Save 'Recovery' $journal $Io.Data
+    $Runtime.Phase = 'Verified'
+    $result | Add-Member -NotePropertyName PreviewSha256 -NotePropertyValue $hash
+    return $result
+}
+
 function Get-LeafProfileCreateArguments {
     param([string]$Operation, $Plan)
     $common = @('--resource-group', $Plan.resourceGroupName, '--subscription', $Plan.target.subscriptionId)
@@ -300,7 +500,7 @@ function Get-LeafProfileCreateArguments {
     if ($Operation -cne 'Share') { throw 'CreateOperationRejected' }
     return @('storage', 'share-rm', 'create', '--storage-account', $Plan.storageAccountName, '--name', 'profiles') + $common + @(
         '--enabled-protocols', 'SMB', '--quota', '100', '--provisioned-iops', '3000', '--provisioned-bandwidth-mibps', '100',
-        '--access-tier', 'Premium', '--output', 'none', '--only-show-errors')
+        '--output', 'none', '--only-show-errors')
 }
 
 function Invoke-LeafProfileProcess {
@@ -345,7 +545,7 @@ function Invoke-LeafProfileAzRead {
 
 function Assert-LeafProfilePrivatePaths {
     param([string]$Root)
-    $paths = @('.env', 'private/', 'private/avd/', 'private/avd/profile-storage-state.json', 'private/avd/profile-storage-cli-preview.json', 'private/avd/profile-storage-cli-state.json', 'private/avd/profile-storage-cli-verification.json', 'private/avd/profile-storage-cli.lock', 'private/avd/profile-storage-cli-state.json.placeholder.tmp')
+    $paths = @('.env', 'private/', 'private/avd/', 'private/avd/profile-storage-state.json', 'private/avd/profile-storage-cli-preview.json', 'private/avd/profile-storage-cli-state.json', 'private/avd/profile-storage-cli-verification.json', 'private/avd/profile-storage-cli.lock', 'private/avd/profile-storage-cli-state.json.placeholder.tmp', 'private/avd/profile-storage-cli-approval.json', 'private/avd/profile-storage-cli-share-rejection.json', 'private/avd/profile-storage-cli-share-recovery-review.json', 'private/avd/profile-storage-cli-share-recovery.json')
     foreach ($relative in $paths) {
         $reply = Invoke-LeafProfileProcess 'git' @('-C', $Root, 'check-ignore', '--quiet', '--', $relative)
         if ($reply.exitCode -ne 0) { throw 'PrivatePathNotIgnored' }
@@ -402,6 +602,11 @@ function Read-LeafProfileNativePreflight {
     return @{ nameAvailable = $availability.nameAvailable; catalog = $catalog }
 }
 
+function Read-LeafProfileNativeRejectedActivity {
+    param($Plan, $Data)
+    return ,(Invoke-LeafProfileAzRead @('monitor', 'activity-log', 'list', '--resource-id', $Plan.shareId, '--subscription', $Plan.target.subscriptionId, '--offset', '6h', '--select', 'resourceId', 'eventTimestamp', 'operationName', 'status', 'subStatus', 'correlationId', '--max-events', '10'))
+}
+
 function Test-LeafProfileStorage {
     param($Definition, $Sources, $Runtime)
     $checks = @{ count = 0 }
@@ -419,18 +624,44 @@ function Test-LeafProfileStorage {
         Preflight = { param($Plan, $Data) $Data.preflightCalls++; Copy-LeafProfileValue $Data.preflight }
         Check = {
             param($Plan, $Hash, $Data)
-            Assert-LeafProfileBinding $Plan $Data.context $Hash $Data.previewHash $Data.savedPlan
+            if ($Data.recoveryActive) {
+                foreach ($kind in $Data.expected.Keys) {
+                    $actual = if ($null -ne $Data.bytes[$kind]) { Get-LeafProfileHash ([byte[]]$Data.bytes[$kind]) } else { '' }
+                    if ($actual -cne $Data.expected[$kind]) { throw 'SyntheticConcurrentDocumentChanged' }
+                }
+            }
+            if ($Plan) { Assert-LeafProfileBinding $Plan $Data.context $Hash $Data.previewHash $Data.savedPlan }
         }
         Save = {
             param($Kind, $Value, $Data)
+            if ($Data.recoveryActive -and $Kind -ceq 'Recovery') {
+                $current = if ($null -ne $Data.bytes.Recovery) { Read-LeafProfileJsonBytes ([byte[]]$Data.bytes.Recovery) } else { $null }
+                Assert-LeafProfileRecoveryJournalUpdate $current $Value
+            }
             $Data.saved[$Kind] = Copy-LeafProfileValue $Value
-            $Data.phases += $(if ($Kind -ceq 'State') { $Value.phase } else { 'Verification' })
+            $Data.phases += $(if ($Data.recoveryActive) { $Kind + ':' + $Value.phase } elseif ($Kind -ceq 'State') { $Value.phase } else { 'Verification' })
+            if ($Data.recoveryActive) {
+                $Data.bytes[$Kind] = Get-LeafProfileJournalBytes $Value
+                $Data.expected[$Kind] = Get-LeafProfileHash ([byte[]]$Data.bytes[$Kind])
+            }
             if ($Data.injectPhase -and $Data.injectPhase -ceq $Value.phase) { $Data.model = Copy-LeafProfileValue $Data.injectedModel }
-            if ($Data.failSave -ceq $Value.phase) { throw 'SyntheticSaveInterruptedAfterDurability' }
+            if (($Data.failSave -and $Data.failSave -ceq $Value.phase) -or $Data.failSaveKind -ceq $Kind) { throw 'SyntheticSaveInterruptedAfterDurability' }
+        }
+        LoadRecovery = {
+            param($Data)
+            $Data.recoveryLoads++
+            if ($Data.failRecoveryLoad -eq $Data.recoveryLoads) { throw 'SyntheticDurableReceiptReadFailed' }
+            Copy-LeafProfileValue $Data.bytes
+        }
+        ReadFailure = {
+            param($Plan, $Data)
+            $Data.activityReads++
+            if ($Data.failActivityRead -eq $Data.activityReads) { throw 'SyntheticActivityReadDenied' }
+            Copy-LeafProfileValue $Data.events
         }
         Submit = {
             param($Operation, $Plan, $Data)
-            $Data.writes++
+            $Data.writes++; $Data.operations += $Operation
             if ($Data.failSubmit -ceq $Operation) { throw 'SyntheticNativeOutcomeUnknown' }
             if ($Operation -ceq 'Account') {
                 $tags = Copy-LeafProfileValue $Plan.definition.tags; $tags['operation-id'] = $Plan.nonce
@@ -460,7 +691,7 @@ function Test-LeafProfileStorage {
         $data = @{
             context = $context; previewHash = ''; savedPlan = $null; writes = 0; preflightCalls = 0; failSubmit = ''; failSave = ''
             injectPhase = ''; injectedModel = $null
-            saved = @{}; phases = @()
+            saved = @{}; phases = @(); operations = @()
             preflight = @{ nameAvailable = $true; catalog = @{ value = @(@{ name = 'PremiumV2_LRS'; kind = 'FileStorage'; tier = 'Premium'; locations = @('swedencentral'); restrictions = @() }) } }
             model = @{
                 context = @{ tenantId = $target.TARGET_TENANT_ID; id = $target.TARGET_SUBSCRIPTION_ID }
@@ -646,16 +877,233 @@ function Test-LeafProfileStorage {
             if (-not $rejected) { throw 'NativeFailureWasNotSanitized' }
         }
     }
+    Confirm-Check 'ProvisionedV2TierIsDerivedOnly' {
+        $fixture = Copy-LeafProfileValue $complete; $io.Data = $fixture.data
+        foreach ($tier in @($null, 'Premium')) {
+            $fixture.data.model.share.accessTier = $tier; $fixture.data.model.shares[0].accessTier = $tier
+            $null = Assert-LeafProfileModel $fixture.plan $fixture.data.model 'Complete'
+        }
+        if ($Definition.share.Contains('accessTier') -or '--access-tier' -cin @(Get-LeafProfileCreateArguments 'Share' $fixture.plan)) { throw 'UnsupportedTierStillSubmitted' }
+    }
+    function Update-RecoveryFixture {
+        param($Fixture)
+        $previous = $Fixture.rejectionHash
+        $Fixture.data.bytes.Rejection = Get-LeafProfileJournalBytes $Fixture.rejection
+        $Fixture.rejectionHash = Get-LeafProfileHash ([byte[]]$Fixture.data.bytes.Rejection)
+        if ($Fixture.review.rejectionSha256 -ceq $previous) { $Fixture.review.rejectionSha256 = $Fixture.rejectionHash }
+        $Fixture.data.bytes.Review = Get-LeafProfileJournalBytes $Fixture.review
+        foreach ($kind in $Fixture.data.bytes.Keys) {
+            $Fixture.data.expected[$kind] = if ($null -ne $Fixture.data.bytes[$kind]) { Get-LeafProfileHash ([byte[]]$Fixture.data.bytes[$kind]) } else { '' }
+        }
+    }
+    function New-RecoveryFixture {
+        param([string]$OldDefinitionMutation)
+        $fixture = New-Fixture
+        $oldDefinition = Copy-LeafProfileValue $Definition; $oldDefinition.share.accessTier = 'Premium'
+        switch ($OldDefinitionMutation) {
+            'Extra' { $oldDefinition.share.extra = 'not-approved' }
+            'Quota' { $oldDefinition.share.shareQuota = 101 }
+            'Iops' { $oldDefinition.share.provisionedIops = 3001 }
+            'Throughput' { $oldDefinition.share.provisionedBandwidthMibps = 101 }
+            'Account' { $oldDefinition.account.allowSharedKeyAccess = $true }
+            'MissingTier' { $null = $oldDefinition.share.Remove('accessTier') }
+            'WrongTier' { $oldDefinition.share.accessTier = 'Hot' }
+        }
+        $original = Copy-LeafProfileValue $fixture.plan; $original.definition = $oldDefinition
+        $controllerBytes = [Text.Encoding]::UTF8.GetBytes('SYNTHETIC_FROZEN_CONTROLLER')
+        $definitionBytes = Get-LeafProfileJournalBytes $oldDefinition
+        $original.sources.controller = Get-LeafProfileHash $controllerBytes
+        $original.sources.definition = Get-LeafProfileHash $definitionBytes
+        $previewBytes = Get-LeafProfileJournalBytes $original; $originalHash = Get-LeafProfileHash $previewBytes
+        $null = & $io.Submit 'Account' $fixture.plan $fixture.data
+        $checkpoint = Get-LeafProfileJsonHash (Assert-LeafProfileModel $fixture.plan $fixture.data.model 'Account')
+        $state = @{ schemaVersion = 1; owner = $original.owner; nonce = $original.nonce; previewSha256 = $originalHash; phase = 'ShareSubmissionPending'; accountCallCompleted = $true; accountReadbackSha256 = $checkpoint; verificationSha256 = '' }
+        $approval = @{ status = 'ExplicitlyApprovedSeparateCliAccountAndShare'; separateAccountRiskExplicitlyAccepted = $true; approvedCloudCreates = 2; previewSha256 = $originalHash; nonce = $original.nonce; target = Copy-LeafProfileValue $original.target; storageAccountName = $original.storageAccountName; storageAccountId = $original.storageAccountId; shareId = $original.shareId }
+        $stateBytes = Get-LeafProfileJournalBytes $state; $approvalBytes = Get-LeafProfileJournalBytes $approval
+        $archives = [ordered]@{}
+        foreach ($entry in @(@{ key = 'controller'; bytes = $controllerBytes }, @{ key = 'definition'; bytes = $definitionBytes }, @{ key = 'preview'; bytes = $previewBytes }, @{ key = 'state'; bytes = $stateBytes }, @{ key = 'approval'; bytes = $approvalBytes })) {
+            $archives[$entry.key] = @{ sha256 = Get-LeafProfileHash $entry.bytes; base64 = [Convert]::ToBase64String($entry.bytes) }
+        }
+        $failureEvent = @{ resourceId = $original.shareId; eventTimestamp = '2000-01-01T00:00:00Z'; operationName = @{ value = 'Microsoft.Storage/storageAccounts/fileServices/shares/write' }; status = @{ value = 'Failed' }; subStatus = @{ value = 'BadRequest' }; correlationId = '00000000-0000-0000-0000-000000000004' }
+        $rejection = @{ schemaVersion = 1; status = 'NativeShareCreateTerminalBadRequest'; scope = 'CorrectUnsupportedProvisionedV2AccessTierOnly'; owner = $original.owner; nonce = $original.nonce; previewSha256 = $originalHash; stateSha256 = Get-LeafProfileHash $stateBytes; nativeFailure = $failureEvent; nativeErrorCode = 'AccessTierNotSupported'; archives = $archives; oldNmeIntentSha256 = $original.legacyIntentSha256; envSha256 = $original.envSha256; correctiveResourceScope = 'SameOwnedAccountSameShareSameQuotaIopsBandwidthNoAccountRecreate'; additionalAccountOrOtherResourceApproved = $false; sourceCommit = '45d4cff' }
+        $rejectionHash = Get-LeafProfileHash (Get-LeafProfileJournalBytes $rejection)
+        $review = @{ schemaVersion = 1; status = 'ExplicitlyReviewedSameShareCorrection'; rejectionSha256 = $rejectionHash; originalPreviewSha256 = $originalHash; nonce = $original.nonce; sources = Copy-LeafProfileValue $Sources; definition = Copy-LeafProfileValue $Definition; originalSameResourceScopeApproved = $true; protectedAccountWriterUnchanged = $true; nativeProcessUnchanged = $true; targetPreservationReviewed = $true }
+        $fixture.plan = $original; $fixture.originalPreviewHash = $originalHash; $fixture.rejectionHash = $rejectionHash
+        $fixture.rejection = $rejection; $fixture.review = $review
+        $fixture.data.recoveryActive = $true; $fixture.data.activityReads = 0; $fixture.data.failActivityRead = 0; $fixture.data.recoveryLoads = 0
+        $fixture.data.events = @((Copy-LeafProfileValue $failureEvent))
+        $fixture.data.bytes = @{ Preview = $previewBytes; State = $stateBytes; Approval = $approvalBytes; Rejection = $null; Review = $null; Recovery = $null; Verification = $null }
+        $fixture.data.expected = @{}; $fixture.data.savedPlan = Copy-LeafProfileValue $original; $fixture.data.previewHash = $originalHash
+        $fixture.data.writes = 0; $fixture.data.operations = @()
+        Update-RecoveryFixture $fixture
+        return $fixture
+    }
+    $fixture = New-RecoveryFixture
+    $metadataEvent = Copy-LeafProfileValue $fixture.rejection.nativeFailure
+    $metadataEvent.category = @{ value = 'Administrative'; localizedValue = 'Administrative' }
+    $metadataEvent.id = '/subscriptions/' + $fixture.plan.target.subscriptionId + '/providers/Microsoft.Insights/eventtypes/management/values/synthetic'
+    $metadataEvent.resourceGroup = $fixture.plan.resourceGroupName
+    $metadataEvent.submissionTimestamp = '2000-01-01T00:00:01Z'
+    Confirm-Check 'SelectedAdministrativeActivityMetadataAccepted' { Assert-LeafProfileRejectedEvent $fixture.plan $metadataEvent }
+    $metadataEvent.submissionTimestamp = '0001-01-01T00:00:00'
+    Confirm-Check 'OptionalCliSdkMinimumTimestampAccepted' { Assert-LeafProfileRejectedEvent $fixture.plan $metadataEvent }
+    $metadataEvent.properties = @{}
+    Confirm-Check 'ActivityResponsePropertiesRejected' { Assert-LeafProfileRejectedEvent $fixture.plan $metadataEvent } -Reject
+    foreach ($nameVariant in @('MissingRedundantName', 'ConflictingName')) {
+        $fixture = New-RecoveryFixture
+        $approval = Read-LeafProfileJsonBytes ([byte[]]$fixture.data.bytes.Approval)
+        if ($nameVariant -ceq 'MissingRedundantName') { $null = $approval.Remove('storageAccountName') }
+        else { $approval.storageAccountName = 'stavdprofilesswc998' }
+        $approvalBytes = Get-LeafProfileJournalBytes $approval
+        $fixture.data.bytes.Approval = $approvalBytes
+        $fixture.rejection.archives.approval = @{ sha256 = Get-LeafProfileHash $approvalBytes; base64 = [Convert]::ToBase64String($approvalBytes) }
+        Update-RecoveryFixture $fixture
+        if ($nameVariant -ceq 'MissingRedundantName') {
+            Confirm-Check 'OriginalIdBoundApprovalWithoutRedundantName' {
+                $result = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime
+                if ($result.MutationRequests -ne 1 -or -not (Test-LeafProfileEqual $fixture.data.operations @('Share'))) { throw 'IdBoundApprovalRecoveryScopeChanged' }
+            }
+        } else {
+            Confirm-Check 'ConflictingExplicitApprovalNameRejected' { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+            if ($fixture.data.writes -or $fixture.data.saved.Count) { throw 'ConflictingApprovalNamePassedIntent' }
+        }
+    }
+    $fixture = New-RecoveryFixture
+    Confirm-Check 'BoundRejectedShareRecoveryWritesShareOnly' {
+        $beforePreflight = $fixture.data.preflightCalls
+        $result = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime
+        $journal = $fixture.data.saved.Recovery
+        if ($result.MutationRequests -ne 1 -or $result.AzureChangesMade -ne 1 -or $result.FullWorkloadAcceptance -or $result.NmeLinkPerformed -or -not (Test-LeafProfileEqual $fixture.data.operations @('Share')) -or $fixture.data.writes -ne 1 -or $fixture.data.preflightCalls -ne $beforePreflight -or $fixture.data.activityReads -ne 2 -or $journal.phase -cne 'Verified' -or $journal.correctedPreviewSha256 -cne $result.PreviewSha256 -or $journal.finalStateSha256 -cne $fixture.data.expected.State -or $journal.verificationFileSha256 -cne $fixture.data.expected.Verification -or $fixture.data.saved.State.accountReadbackSha256 -cne $journal.accountReadbackSha256 -or -not $fixture.data.saved.State.accountCallCompleted -or $fixture.data.expected.Approval -cne $journal.archiveSha256.approval -or $fixture.data.expected.Rejection -cne $fixture.rejectionHash -or -not (Test-LeafProfileEqual $fixture.data.phases @('Recovery:RecoveryIntentRecorded', 'Preview:', 'State:ShareSubmissionPending', 'Recovery:CorrectedShareSubmissionPending', 'Verification:', 'State:Verified', 'Recovery:Verified'))) { throw 'ShareOnlyRecoveryContractFailed' }
+    }
+    $recoveryComplete = Copy-LeafProfileValue $fixture
+    foreach ($mode in @('Verify', 'Apply')) {
+        Confirm-Check ('RecoveredOrdinaryNoChange' + $mode) {
+            $before = $fixture.data.writes; $preflightBefore = $fixture.data.preflightCalls
+            $result = Invoke-LeafProfileLifecycle $mode $fixture.data.savedPlan $fixture.data.saved.State $fixture.data.previewHash $io @{ Phase = 'NotStarted'; MutationRequests = 0; IntentRecorded = $false }
+            if ($result.Mode -cne 'NoChange' -or $result.MutationRequests -or $result.AzureChangesMade -or $fixture.data.writes -ne $before -or $fixture.data.preflightCalls -ne $preflightBefore) { throw 'RecoveredOrdinaryModeReplayed' }
+        }
+    }
+    Confirm-Check 'CompletedRecoveryNeverResubmits' { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+    if ($fixture.data.writes -ne 1) { throw 'CompletedRecoveryReplayed' }
+    foreach ($drift in @('Extra', 'Quota', 'Iops', 'Throughput', 'Account', 'MissingTier', 'WrongTier')) {
+        $fixture = New-RecoveryFixture $drift
+        Confirm-Check ('RecoveryDefinitionDelta' + $drift) { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+        if ($fixture.data.writes -or $fixture.data.saved.Count) { throw 'DefinitionDeltaPassedRecoveryIntent' }
+    }
+    foreach ($drift in @('Correlation', 'Resource', 'Operation', 'FailureStatus', 'SubStatus', 'Timestamp', 'Success', 'DuplicateFailure', 'Truncated', 'Absence', 'Denied', 'Nonce', 'Approval', 'MissingApproval', 'ArchiveBytes', 'PreviewBytes', 'StateBytes', 'ReviewSources', 'ReviewDefinition', 'ReviewRejection', 'ReviewNonce', 'ReviewFlag', 'ReviewStringFlag', 'Environment', 'Legacy', 'TargetParser', 'JournalSource', 'JournalFunction', 'Group', 'AccountProof', 'AccountSecurity', 'ExistingShare', 'PreviewArgument', 'RejectionArgument', 'RejectionStatus', 'AdditionalScope', 'SourceCommit')) {
+        $fixture = New-RecoveryFixture
+        switch ($drift) {
+            'Correlation' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].correlationId = '00000000-0000-0000-0000-000000000005' }
+            'Resource' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].resourceId += '-other' }
+            'Operation' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].operationName.value = 'Microsoft.Storage/storageAccounts/write' }
+            'FailureStatus' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].status.value = 'Started' }
+            'SubStatus' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].subStatus.value = 'Conflict' }
+            'Timestamp' { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)); $fixture.data.events[0].eventTimestamp = '2000-01-01T00:01:00Z' }
+            'Success' { $success = Copy-LeafProfileValue $fixture.rejection.nativeFailure; $success.status.value = 'Succeeded'; $fixture.data.events = @($fixture.rejection.nativeFailure, $success) }
+            'DuplicateFailure' { $fixture.data.events = @($fixture.rejection.nativeFailure, $fixture.rejection.nativeFailure) }
+            'Truncated' { $fixture.data.events = @(1..10 | ForEach-Object { Copy-LeafProfileValue $fixture.rejection.nativeFailure }) }
+            'Absence' { $fixture.data.events = @() }
+            'Denied' { $fixture.data.failActivityRead = 1 }
+            'Nonce' { $fixture.rejection.nonce = 'a' * 32 }
+            'Approval' { $approval = Read-LeafProfileJsonBytes ([byte[]]$fixture.data.bytes.Approval); $approval.separateAccountRiskExplicitlyAccepted = $false; $fixture.data.bytes.Approval = Get-LeafProfileJournalBytes $approval }
+            'MissingApproval' { $fixture.data.bytes.Approval = $null }
+            'ArchiveBytes' { $fixture.rejection.archives.controller.base64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('SYNTHETIC_CHANGED_CONTROLLER')) }
+            'PreviewBytes' { $fixture.data.bytes.Preview = [byte[]](@($fixture.data.bytes.Preview) + @(32)) }
+            'StateBytes' { $fixture.data.bytes.State = [byte[]](@($fixture.data.bytes.State) + @(32)) }
+            'ReviewSources' { $fixture.review.sources.controller = 'A' * 64 }
+            'ReviewDefinition' { $fixture.review.definition.share.provisionedIops = 3001 }
+            'ReviewRejection' { $fixture.review.rejectionSha256 = 'A' * 64 }
+            'ReviewNonce' { $fixture.review.nonce = 'a' * 32 }
+            'ReviewFlag' { $fixture.review.protectedAccountWriterUnchanged = $false }
+            'ReviewStringFlag' { $fixture.review.nativeProcessUnchanged = 'true' }
+            'Environment' { $fixture.data.context.envSha256 = 'A' * 64 }
+            'Legacy' { $fixture.data.context.legacySha256 = 'A' * 64 }
+            'TargetParser' { $fixture.data.context.sources.targetParser = 'A' * 64; $fixture.review.sources.targetParser = 'A' * 64 }
+            'JournalSource' { $fixture.data.context.sources.journalSource = 'A' * 64; $fixture.review.sources.journalSource = 'A' * 64 }
+            'JournalFunction' { $fixture.data.context.sources.journalFunction = 'A' * 64; $fixture.review.sources.journalFunction = 'A' * 64 }
+            'Group' { $fixture.data.model.group.tags.preserved = 'changed' }
+            'AccountProof' { $fixture.data.model.account.id = $fixture.data.model.account.id.ToUpperInvariant(); $fixture.data.model.accounts[0].id = $fixture.data.model.account.id }
+            'AccountSecurity' { $fixture.data.model.account.allowSharedKeyAccess = $true }
+            'ExistingShare' { $share = Copy-LeafProfileValue $Definition.share; $share.id = $fixture.plan.shareId; $share.type = 'Microsoft.Storage/storageAccounts/fileServices/shares'; $fixture.data.model.share = $share; $fixture.data.model.shares = @($share) }
+            'RejectionStatus' { $fixture.rejection.status = 'ClientDidNotSubmit' }
+            'AdditionalScope' { $fixture.rejection.additionalAccountOrOtherResourceApproved = $true }
+            'SourceCommit' { $fixture.rejection.sourceCommit = 'not-the-frozen-owner' }
+        }
+        if (-not $fixture.data.ContainsKey('events')) { $fixture.data.events = @((Copy-LeafProfileValue $fixture.rejection.nativeFailure)) }
+        Update-RecoveryFixture $fixture
+        if ($drift -ceq 'PreviewArgument') { $fixture.originalPreviewHash = 'A' * 64 }
+        if ($drift -ceq 'RejectionArgument') { $fixture.rejectionHash = 'A' * 64 }
+        Confirm-Check ('RejectRecovery' + $drift) { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+        if ($fixture.data.writes -or $fixture.data.saved.Count) { throw 'InvalidRecoveryEvidencePassedIntent' }
+    }
+    foreach ($failure in @('IntentSave', 'PreviewSave', 'StateSave', 'PendingSave', 'SecondActivityRead', 'Submit', 'VerificationSave')) {
+        $fixture = New-RecoveryFixture
+        switch ($failure) {
+            'IntentSave' { $fixture.data.failSave = 'RecoveryIntentRecorded' }
+            'PreviewSave' { $fixture.data.failSaveKind = 'Preview' }
+            'StateSave' { $fixture.data.failSaveKind = 'State' }
+            'PendingSave' { $fixture.data.failSave = 'CorrectedShareSubmissionPending' }
+            'SecondActivityRead' { $fixture.data.failActivityRead = 2 }
+            'Submit' { $fixture.data.failSubmit = 'Share' }
+            'VerificationSave' { $fixture.data.failSaveKind = 'Verification' }
+        }
+        Confirm-Check ('InterruptedRecovery' + $failure) { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+        $journal = Read-LeafProfileJsonBytes ([byte[]]$fixture.data.bytes.Recovery)
+        $before = $fixture.data.writes
+        if (-not $fixture.runtime.IntentRecorded -or $journal.phase -cnotin @('RecoveryIntentRecorded', 'CorrectedShareSubmissionPending') -or $fixture.data.operations -contains 'Account' -or $before -ne $(if ($failure -cin @('Submit', 'VerificationSave')) { 1 } else { 0 })) { throw 'InterruptedRecoveryDidNotRemainPending' }
+        Confirm-Check ('InterruptedRecoveryCannotReplay' + $failure) { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+        if ($fixture.data.writes -ne $before) { throw 'InterruptedRecoveryReplayed' }
+        Confirm-Check ('InterruptedOrdinaryApplyCannotReplay' + $failure) { $null = Invoke-LeafProfileLifecycle 'Apply' $fixture.data.savedPlan (Read-LeafProfileJsonBytes ([byte[]]$fixture.data.bytes.State)) $fixture.data.previewHash $io @{ Phase = 'NotStarted'; MutationRequests = 0; IntentRecorded = $false } } -Reject
+        if ($fixture.data.writes -ne $before) { throw 'InterruptedOrdinaryApplyReplayed' }
+    }
+    $fixture = New-RecoveryFixture; $fixture.data.failRecoveryLoad = 3
+    Confirm-Check 'LateDurableReadFailureLeavesRecoveryPending' { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+    if ($fixture.runtime.Phase -cne 'CorrectedShareSubmissionPending' -or $fixture.data.saved.Recovery.phase -cne 'CorrectedShareSubmissionPending' -or $fixture.data.writes -ne 1 -or $fixture.data.saved.State.phase -cne 'Verified') { throw 'LateFailureClaimedCompletedRecovery' }
+    Confirm-Check 'LateDurableReadFailureCannotReplay' { $null = Invoke-LeafProfileRejectedShareRecovery $fixture.originalPreviewHash $fixture.rejectionHash $io $fixture.runtime } -Reject
+    if ($fixture.data.writes -ne 1) { throw 'LateFailureReplayedCorrection' }
+    $fixture = Copy-LeafProfileValue $recoveryComplete; $io.Data = $fixture.data
+    Confirm-Check 'ImmutableRecoveryJournalCannotChangeOrRestart' {
+        $completed = $fixture.data.saved.Recovery
+        $intent = Copy-LeafProfileValue $completed; $intent.phase = 'RecoveryIntentRecorded'; $intent.finalStateSha256 = ''; $intent.verificationFileSha256 = ''
+        $pending = Copy-LeafProfileValue $intent; $pending.phase = 'CorrectedShareSubmissionPending'
+        Assert-LeafProfileRecoveryJournalUpdate $null $intent
+        Assert-LeafProfileRecoveryJournalUpdate $intent $pending
+        Assert-LeafProfileRecoveryJournalUpdate $pending $completed
+        foreach ($field in @('nonce', 'rejectionSha256', 'correctedPreviewSha256', 'accountReadbackSha256')) {
+            $changed = Copy-LeafProfileValue $pending; $changed[$field] = 'not-the-frozen-value'
+            $rejected = $false
+            try { Assert-LeafProfileRecoveryJournalUpdate $intent $changed } catch { $rejected = $true }
+            if (-not $rejected) { throw 'RecoveryIdentityWasMutable' }
+        }
+        $rejected = $false
+        try { Assert-LeafProfileRecoveryJournalUpdate $completed $intent } catch { $rejected = $true }
+        if (-not $rejected) { throw 'CompletedRecoveryJournalReused' }
+    }
+    Confirm-Check 'SelectedActivityAdapterExactArguments' {
+        & {
+            $observed = @{ calls = 0 }
+            function Invoke-LeafProfileProcess {
+                param([string]$Program, [string[]]$Arguments)
+                $expected = @('monitor', 'activity-log', 'list', '--resource-id', $fixture.plan.shareId, '--subscription', $fixture.plan.target.subscriptionId, '--offset', '6h', '--select', 'resourceId', 'eventTimestamp', 'operationName', 'status', 'subStatus', 'correlationId', '--max-events', '10', '--output', 'json', '--only-show-errors')
+                if ($Program -cne 'az' -or -not (Test-LeafProfileEqual $Arguments $expected)) { throw 'ActivitySelectionBoundaryChanged' }
+                $observed.calls++
+                return @{ exitCode = 0; stdout = ConvertTo-Json -InputObject @($fixture.rejection.nativeFailure) -Depth 12 -Compress; stderr = '' }
+            }
+            $events = Read-LeafProfileNativeRejectedActivity $fixture.plan $null
+            Assert-LeafProfileRejectedActivity $fixture.plan $fixture.rejection.nativeFailure $events
+            if ($observed.calls -ne 1) { throw 'ActivityAdapterRepeatedNativeRead' }
+        }
+    }
     $Runtime.FailedCheck = ''
     [pscustomobject]@{ Succeeded = $true; Mode = 'CheckOnly'; Status = 'OfflineChecksPassed'; ChecksPassed = $checks.count; AzureChangesMade = 0; MutationRequests = 0; PrivateInputsRead = $false; NativeCommandsInvoked = 0; CloudAccess = $false; FullWorkloadAcceptance = $false; NmeLinkPerformed = $false }
 }
 
 $lock = $null
 try {
-    $modeCount = [int]$Apply.IsPresent + [int]$Verify.IsPresent + [int]$CheckOnly.IsPresent
-    $mode = if ($Apply) { 'Apply' } elseif ($Verify) { 'Verify' } elseif ($CheckOnly) { 'CheckOnly' } else { 'Preview' }
-    $allowed = switch ($mode) { 'Preview' { @('StorageAccountName') } 'Apply' { @('Apply', 'OperatorApproved', 'PreviewSha256') } 'Verify' { @('Verify') } 'CheckOnly' { @('CheckOnly') } }
-    if ($modeCount -gt 1 -or @($PSBoundParameters.Keys | Where-Object { $_ -cnotin $allowed }).Count -or ($mode -ceq 'Preview' -and -not $PSBoundParameters.ContainsKey('StorageAccountName')) -or ($mode -ceq 'Apply' -and (-not $OperatorApproved -or $PreviewSha256 -cnotmatch '^[A-Fa-f0-9]{64}$'))) { throw 'ExplicitModeArgumentsRequired' }
+    $modeCount = [int]$Apply.IsPresent + [int]$Verify.IsPresent + [int]$CheckOnly.IsPresent + [int]$RecoverRejectedShare.IsPresent
+    $mode = if ($Apply) { 'Apply' } elseif ($Verify) { 'Verify' } elseif ($CheckOnly) { 'CheckOnly' } elseif ($RecoverRejectedShare) { 'RecoverRejectedShare' } else { 'Preview' }
+    $allowed = switch ($mode) { 'Preview' { @('StorageAccountName') } 'Apply' { @('Apply', 'OperatorApproved', 'PreviewSha256') } 'Verify' { @('Verify') } 'CheckOnly' { @('CheckOnly') } 'RecoverRejectedShare' { @('RecoverRejectedShare', 'OperatorApproved', 'PreviewSha256', 'RejectionSha256') } }
+    if ($modeCount -gt 1 -or @($PSBoundParameters.Keys | Where-Object { $_ -cnotin $allowed }).Count -or ($mode -ceq 'Preview' -and -not $PSBoundParameters.ContainsKey('StorageAccountName')) -or ($mode -cin @('Apply', 'RecoverRejectedShare') -and (-not $OperatorApproved -or $PreviewSha256 -cnotmatch '^[A-Fa-f0-9]{64}$')) -or ($mode -ceq 'RecoverRejectedShare' -and $RejectionSha256 -cnotmatch '^[A-Fa-f0-9]{64}$')) { throw 'ExplicitModeArgumentsRequired' }
     $sources = Get-LeafProfileSources $root
     . (Join-Path $root 'identity/Target.ps1')
     $writerText = Get-LeafProfileWriterSource (Join-Path $root 'identity/Deploy-PilotCounterpart.ps1')
@@ -670,20 +1118,34 @@ try {
     $envHash = Get-LeafProfileFileHash $envPath; $legacyHash = Get-LeafProfileFileHash $legacyPath
     $target = Read-LeafProfileTarget $root
     $context = @{ target = $target; definition = $definition; sources = $sources; envSha256 = $envHash; legacySha256 = $legacyHash; legacy = (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($legacyPath)) -AsHashtable -DateKind String) }
-    $paths = @{ Preview = Join-Path $root 'private/avd/profile-storage-cli-preview.json'; State = Join-Path $root 'private/avd/profile-storage-cli-state.json'; Verification = Join-Path $root 'private/avd/profile-storage-cli-verification.json' }
+    $paths = @{ Preview = Join-Path $root 'private/avd/profile-storage-cli-preview.json'; State = Join-Path $root 'private/avd/profile-storage-cli-state.json'; Verification = Join-Path $root 'private/avd/profile-storage-cli-verification.json'; Approval = Join-Path $root 'private/avd/profile-storage-cli-approval.json'; Rejection = Join-Path $root 'private/avd/profile-storage-cli-share-rejection.json'; Review = Join-Path $root 'private/avd/profile-storage-cli-share-recovery-review.json'; Recovery = Join-Path $root 'private/avd/profile-storage-cli-share-recovery.json' }
     $current = Invoke-LeafProfileAzRead @('account', 'show')
     Assert-LeafProfileContext @{ target = @{ tenantId = $target.TARGET_TENANT_ID; subscriptionId = $target.TARGET_SUBSCRIPTION_ID } } $current
     $lockPath = Join-Path $root 'private/avd/profile-storage-cli.lock'
     if ([IO.File]::Exists($lockPath) -and ([IO.FileInfo]::new($lockPath)).Length -ne 0) { throw 'UnownedLockRejected' }
     $lock = [IO.File]::Open($lockPath, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-    $data = @{ root = $root; context = $context; envPath = $envPath; legacyPath = $legacyPath; paths = $paths; expected = @{}; previewHash = ''; savedPlan = $null }
+    $data = @{ root = $root; context = $context; envPath = $envPath; legacyPath = $legacyPath; paths = $paths; expected = @{}; previewHash = ''; savedPlan = $null; recoveryActive = ($mode -ceq 'RecoverRejectedShare') }
     foreach ($kind in @('Preview', 'State', 'Verification')) { $data.expected[$kind] = if ([IO.File]::Exists($paths[$kind])) { Get-LeafProfileFileHash $paths[$kind] } else { '' } }
+    if ($data.recoveryActive) {
+        foreach ($kind in @('Approval', 'Rejection', 'Review', 'Recovery')) { $data.expected[$kind] = if ([IO.File]::Exists($paths[$kind])) { Get-LeafProfileFileHash $paths[$kind] } else { '' } }
+    }
     $io = @{
         Data = $data; Read = ${function:Read-LeafProfileNativeModel}; Preflight = ${function:Read-LeafProfileNativePreflight}
+        ReadFailure = ${function:Read-LeafProfileNativeRejectedActivity}
+        LoadRecovery = {
+            param($Data)
+            $bundle = @{}
+            foreach ($kind in @('Preview', 'State', 'Verification', 'Approval', 'Rejection', 'Review', 'Recovery')) {
+                $bundle[$kind] = if ([IO.File]::Exists($Data.paths[$kind])) { [IO.File]::ReadAllBytes($Data.paths[$kind]) } else { $null }
+            }
+            return $bundle
+        }
         Check = {
             param($Plan, $Hash, $Data)
             if ((Get-LeafProfileFileHash $Data.envPath) -cne $Data.context.envSha256 -or (Get-LeafProfileFileHash $Data.legacyPath) -cne $Data.context.legacySha256 -or -not (Test-LeafProfileEqual (Get-LeafProfileSources $Data.root) $Data.context.sources)) { throw 'CurrentInputOrSourceChanged' }
-            foreach ($kind in @('State', 'Verification')) {
+            $checked = @('State', 'Verification')
+            if ($Data.recoveryActive) { $checked += @('Preview', 'Approval', 'Rejection', 'Review', 'Recovery') }
+            foreach ($kind in $checked) {
                 $expected = $Data.expected[$kind]; $exists = [IO.File]::Exists($Data.paths[$kind])
                 if (($exists -and (-not $expected -or (Get-LeafProfileFileHash $Data.paths[$kind]) -cne $expected)) -or (-not $exists -and $expected)) { throw 'ConcurrentOwnerDocumentChanged' }
             }
@@ -701,18 +1163,32 @@ try {
         }
         Save = {
             param($Kind, $Value, $Data)
-            if ($Kind -cnotin @('State', 'Verification')) { throw 'OwnerDocumentRejected' }
+            $allowedKinds = @('State', 'Verification')
+            if ($Data.recoveryActive) { $allowedKinds += @('Preview', 'Recovery') }
+            if ($Kind -cnotin $allowedKinds) { throw 'OwnerDocumentRejected' }
             Assert-LeafProfilePrivatePaths $Data.root
             $path = $Data.paths[$Kind]; $expected = $Data.expected[$Kind]
             if ([IO.File]::Exists($path)) {
                 if (-not $expected -or (Get-LeafProfileFileHash $path) -cne $expected) { throw 'OwnerDocumentChanged' }
             } elseif ($expected) { throw 'OwnerDocumentDisappeared' }
-            Save-LeafCanaryHostJournal $Value $path
+            if ($Kind -ceq 'Recovery') {
+                $current = if ($expected) { Read-LeafProfileJsonBytes ([IO.File]::ReadAllBytes($path)) } else { $null }
+                Assert-LeafProfileRecoveryJournalUpdate $current $Value
+            }
+            if ($Kind -ceq 'Recovery' -and -not $expected) {
+                $stream = [IO.File]::Open($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+                try { $bytes = Get-LeafProfileJournalBytes $Value; $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+            } else { Save-LeafCanaryHostJournal $Value $path }
             if (-not (Test-LeafProfileEqual $Value (ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -AsHashtable -DateKind String))) { throw 'OwnerDocumentDurabilityNotProven' }
+            if ($Data.recoveryActive -and (Get-LeafProfileFileHash $path) -cne (Get-LeafProfileHash (Get-LeafProfileJournalBytes $Value))) { throw 'RecoveryDocumentBytesNotDurable' }
             $Data.expected[$Kind] = Get-LeafProfileFileHash $path
         }
     }
     $null = & $io.Check $null '' $data
+    if ($mode -ceq 'RecoverRejectedShare') {
+        Invoke-LeafProfileRejectedShareRecovery $PreviewSha256.ToUpperInvariant() $RejectionSha256.ToUpperInvariant() $io $runtime
+        return
+    }
     if ($mode -ceq 'Preview') {
         if (@($data.expected.Values | Where-Object { $_ }).Count) { throw 'ExistingOwnerDocumentsRequireReview' }
         $plan = New-LeafProfilePreview $context $StorageAccountName $io
