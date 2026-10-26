@@ -93,6 +93,21 @@ Actual link values are written only to ignored `private/identity/nme/linking.jso
 
 This prepares linkable network/directory infrastructure, not a completed NMe link or an end-to-end domain-joined desktop test. NMe remains the owner of its linked-network/directory configuration; existing AD/DC/network definitions retain their current owner. AD-to-Entra synchronization is unchanged and remains a separate prerequisite for workloads that require hybrid users. The three hybrid product tracks are not made equivalent by this shared preparation. The weekday DC operating window still applies.
 
+## Task Automation Private Blob Connectivity
+
+[Deploy-TaskAutomationBlobNetwork.ps1](Deploy-TaskAutomationBlobNetwork.ps1) previews an additive Blob-only private path for the uniquely vendor-tagged Task Automation storage account. [task-automation-blob-network.bicep](task-automation-blob-network.bicep) owns only its new private endpoint and private DNS zone group. It reuses the verified NMe management VNet, nondelegated private-endpoint subnet, existing management Blob DNS zone and existing VNet link; it never reruns Marketplace bootstrap, creates another network/zone/link, or changes the storage account, exception window, public access, roles or services. Existing management endpoints and records retain their owners. This is separate from the workload artifact endpoint.
+
+```powershell
+& ./nme/Deploy-TaskAutomationBlobNetwork.ps1 -CheckOnly
+& ./nme/Deploy-TaskAutomationBlobNetwork.ps1 -Preview
+& ./nme/Deploy-TaskAutomationBlobNetwork.ps1 -Apply -OperatorApproved -PreviewSha256 <reviewed-preview-sha256>
+& ./nme/Deploy-TaskAutomationBlobNetwork.ps1 -Verify
+```
+
+Preview requires the exact installed target, current finite storage exception, source/input hashes and preservation baseline. Native full-result what-if must contain only the two expected creates; unrelated resources may appear only as zero-delta `Ignore` entries in the exact management group. Unexpected creates, modifications, deletions, ambiguous `Deploy` results and out-of-scope changes stop. A preview or existing subscription budget does not authorize recurring Private Link charges; separately approve the exact private preview before apply. Private parameters, preview/state/verification and cost decisions remain under ignored local configuration/evidence, never in this guide.
+
+Apply retains intent before one incremental deployment. An unresolved intent, unjournaled existing resource or changed approval/source/input refuses replay or adoption. Verification requires the exact approved Blob endpoint, expected private NIC/address, matching DNS A record, preserved VNet link and unchanged storage/app/network/existing DNS/endpoint baseline. A converged repeated apply must be `NoChange` without another deployment. Control-plane verification is not proof of worker recovery: inspect a subsequent natural worker iteration separately. No worker retry/restart, public-access fallback, signature bypass or key/SAS retrieval is included.
+
 ## Storage Authentication Compatibility
 
 The pinned vendor template creates SAS/key-based data-protection and locks-storage configuration. Private endpoints restrict network access; they do not replace that authentication. If effective governance sets storage `allowSharedKeyAccess=false`, the application can return HTTP 500 with `KeyBasedAuthenticationNotPermitted` even when every private endpoint is approved. `-Verify` reports the actual storage setting; inspect minimized application-exception evidence privately rather than opening backends or repeatedly redeploying.
