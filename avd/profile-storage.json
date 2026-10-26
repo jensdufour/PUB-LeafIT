@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "managementOwner": "AzureCLI",
+  "scope": "ResourcesOnly",
+  "location": "swedencentral",
+  "account": {
+    "sku": "PremiumV2_LRS",
+    "kind": "FileStorage",
+    "publicNetworkAccess": "Disabled",
+    "allowSharedKeyAccess": false,
+    "allowBlobPublicAccess": false,
+    "enableHttpsTrafficOnly": true,
+    "minimumTlsVersion": "TLS1_2",
+    "defaultAction": "Deny",
+    "bypass": "None",
+    "directoryServiceOptions": "None",
+    "defaultSharePermission": "None"
+  },
+  "share": {
+    "name": "profiles",
+    "enabledProtocols": "SMB",
+    "accessTier": "Premium",
+    "shareQuota": 100,
+    "provisionedIops": 3000,
+    "provisionedBandwidthMibps": 100
+  },
+  "tags": {
+    "project": "LeafIT",
+    "workload": "avd",
+    "owner": "cloud-endpoint",
+    "managed-by": "azure-cli",
+    "source-key": "avd.profile-storage.cli"
+  },
+  "nmeOwnership": "LinkingMetadataOnly",
+  "fullWorkloadAcceptance": false
+}
