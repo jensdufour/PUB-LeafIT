@@ -217,6 +217,10 @@ Before handing over or archiving a setup session, retain the actual target's min
 
 Vendor references: [installation](https://nmehelp.getnerdio.com/hc/en-us/articles/26124313550477), [security and permissions](https://nmehelp.getnerdio.com/hc/en-us/articles/43762191552909), [hardening overview](https://nmehelp.getnerdio.com/hc/en-us/articles/26124315691149), [hardening parameters](https://nmehelp.getnerdio.com/hc/en-us/articles/26124385359757), and [Entra-only SQL](https://nmehelp.getnerdio.com/hc/en-us/articles/26124311294733). Recheck the chosen installer/action version before execution.
 
+### Profile Storage UI Source
+
+[avd-profile-storage.json](avd-profile-storage.json) defines the bounded resource-only stage. [Stage-ProfileStorage.mjs](Stage-ProfileStorage.mjs) exports its plan validator and native-UI staging helper; run `node nme/Stage-ProfileStorage.mjs --check-only` for offline bounds tests without a browser or cloud access. The helper is not a complete deployment executor: its receipt-validation flag is a caller precondition, not independent approval or proof of submission. A separately approved browser interface, verified target, current source-bound plan, private spending approval and durable request/result receipts remain required. Never reuse a lost browser cache or clear a pending intent merely because these files or their offline checks are available.
+
 ### Profile Storage Request Readiness
 
 [Test-AvdReadiness.ps1](Test-AvdReadiness.ps1) reports the retained profile-create boundary separately as `ProfileStorageRequest`. A pending intent or an explicit unknown-outcome flag remains `BlockedProfileStorageOutcomeUnknownDoNotReplay`, even when submission was not observed. Missing or malformed evidence stays unknown; a recorded completion still requires the owning workflow's verification. The reader never changes the intent. Metadata-only job history, including hidden jobs where supported, can help identify an original request, but an empty result is not an authoritative non-submission receipt.
