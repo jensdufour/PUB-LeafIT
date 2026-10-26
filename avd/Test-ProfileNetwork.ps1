@@ -1,6 +1,6 @@
 #requires -Version 7.6
 [CmdletBinding(PositionalBinding = $false)]
-param([switch]$Run, [switch]$CheckOnly)
+param([switch]$Run, [switch]$CheckOnly, [string]$AttemptId, [string]$ConflictSha256)
 
 $ErrorActionPreference = 'Stop'
 $VerbosePreference = $DebugPreference = $ProgressPreference = $InformationPreference = 'SilentlyContinue'
@@ -28,6 +28,22 @@ function Get-LeafProfileProbeJson {
 function Get-LeafProfileProbeDigest {
     param($Value)
     Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $Value)))
+}
+
+function Get-LeafProfileProbePaths {
+    param($Parameters)
+    $fresh = $Parameters.ContainsKey('AttemptId')
+    if ($fresh -ne $Parameters.ContainsKey('ConflictSha256') -or ($fresh -and ($Parameters.CheckOnly -or [string]$Parameters.AttemptId -cnotmatch '^[a-f0-9]{32}$' -or [string]$Parameters.ConflictSha256 -cnotmatch '^[A-Fa-f0-9]{64}$'))) { throw 'ExplicitFreshAttemptBindingRequired' }
+    $stem = 'private/avd/profile-network-probe'
+    if ($fresh) { $stem += '-' + $Parameters.AttemptId }
+    $paths = @{ Preview = $stem + '-preview.json'; State = $stem + '-state.json'; Verification = $stem + '-verification.json'; Lock = $stem + '.lock' }
+    if ($fresh) {
+        $paths.Conflict = 'private/avd/profile-network-probe-conflict-reconciliation.json'
+        $paths.OriginalPreview = 'private/avd/profile-network-probe-preview.json'
+        $paths.OriginalState = 'private/avd/profile-network-probe-state.json'
+        $paths.OriginalTransport = 'private/avd/profile-network-probe-transport-handoff.json'
+    }
+    return $paths
 }
 
 function Assert-LeafProfileProbeKeys {
@@ -94,6 +110,7 @@ function Assert-LeafProfileProbeFrozenFiles {
 function Read-LeafProfileProbeContext {
     param($Data)
     $inputPaths = @('.env', 'private/avd/profile-network-preview.json', 'private/avd/profile-network-completion.json', 'private/avd/profile-network-state.json', 'private/avd/profile-network-verification.json', 'private/avd/profile-storage-state.json')
+    if ($Data.paths.ContainsKey('Conflict')) { $inputPaths += @($Data.paths.Conflict, $Data.paths.OriginalPreview, $Data.paths.OriginalState, $Data.paths.OriginalTransport) }
     foreach ($relative in $inputPaths) { Add-LeafProfileProbeFrozenFile $Data $relative }
     $settings = Read-LeafProfileTarget $Data.root
     $target = [ordered]@{ tenantId = $settings.TARGET_TENANT_ID; subscriptionId = $settings.TARGET_SUBSCRIPTION_ID }
@@ -239,6 +256,73 @@ function New-LeafProfileProbePlan {
 function Assert-LeafProfileProbePlan {
     param($Plan, $Context, $Candidate, [string]$ExpectedHash, [string]$ActualHash)
     if ($ExpectedHash -cnotmatch '^[A-F0-9]{64}$' -or $ActualHash -cne $ExpectedHash -or -not (Test-LeafProfileEqual $Plan (New-LeafProfileProbePlan $Context $Candidate ([string]$Plan.nonce)))) { throw 'DiagnosticPreviewBindingChanged' }
+}
+
+function Assert-LeafProfileProbeConflictMetadata {
+    param($Rows, $Failure, [string]$VmId, [DateTimeOffset]$Now)
+    $correlation = [guid]::Empty; $ended = [DateTimeOffset]::MinValue
+    $operation = 'Microsoft.Compute/virtualMachines/runCommand/action'
+    if ($Failure -isnot [Collections.IDictionary] -or $Failure.resourceId -ine $VmId -or $Failure.operationName.value -cne $operation -or $Failure.status.value -cne 'Failed' -or $Failure.subStatus.value -cne 'Conflict' -or -not [guid]::TryParseExact([string]$Failure.correlationId, 'D', [ref]$correlation) -or $correlation -eq [guid]::Empty -or $Failure.eventTimestamp -isnot [string] -or $Failure.eventTimestamp -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$' -or -not [DateTimeOffset]::TryParse($Failure.eventTimestamp, [ref]$ended)) { throw 'PositiveTerminalConflictRequired' }
+    if ($ended -lt $Now.AddHours(-4) -or $ended -gt $Now.AddMinutes(5) -or $Rows -isnot [array] -or $Rows.Count -lt 1 -or $Rows.Count -ge 50) { throw 'FreshCompleteConflictMetadataRequired' }
+    $terminals = 0
+    foreach ($entry in $Rows) {
+        if ($entry -isnot [Collections.IDictionary]) { throw 'ConflictMetadataShapeRejected' }
+        if ($entry.correlationId -ine $Failure.correlationId) { continue }
+        $timestamp = [DateTimeOffset]::MinValue
+        if ($entry.resourceId -ine $VmId -or $entry.operationName.value -cne $operation -or $entry.eventTimestamp -isnot [string] -or -not [DateTimeOffset]::TryParse($entry.eventTimestamp, [ref]$timestamp)) { throw 'RejectedCorrelationBindingChanged' }
+        if ($entry.status.value -iin @('Success', 'Succeeded') -or ($timestamp -ge $ended -and ($entry.status.value -iin @('Accepted', 'Pending', 'Started') -or $entry.subStatus.value -iin @('Accepted', 'Pending')))) { throw 'RejectedCorrelationNotTerminal' }
+        if ($entry.status.value -ceq 'Failed' -and $entry.subStatus.value -ceq 'Conflict') {
+            if ($entry.eventTimestamp -cne $Failure.eventTimestamp) { throw 'RejectedTerminalTimestampChanged' }
+            $terminals++
+        }
+    }
+    if ($terminals -ne 1) { throw 'UniqueTerminalConflictRequired' }
+}
+
+function Assert-LeafProfileProbeFreshAttempt {
+    param($Frame, [string]$ExpectedFrameHash, [string]$ActualFrameHash, [string]$Id, $Context, $Candidate, $CurrentBytes, [scriptblock]$ReadActivity, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow)
+    if ($ExpectedFrameHash -cnotmatch '^[A-Fa-f0-9]{64}$' -or $ActualFrameHash -cnotmatch '^[A-Fa-f0-9]{64}$' -or $ActualFrameHash -ine $ExpectedFrameHash) { throw 'PinnedConflictRecordRequired' }
+    $paths = Get-LeafProfileProbePaths @{ AttemptId = $Id; ConflictSha256 = $ExpectedFrameHash }
+    Assert-LeafProfileProbeKeys $Frame @('schemaVersion', 'scope', 'status', 'archives', 'nativeFailure', 'newAttemptId', 'newReadonlyAttemptExplicitlyRequested', 'configurationWritesAllowed', 'vmRestartOrCancellationAllowed', 'oldJournalMustRemainUnchanged', 'freshNativeActionLimit')
+    if ($Frame.scope -cne 'FreshReadOnlyDiagnosticAfterProvenTerminalConflict' -or $Frame.status -cne 'OriginalProbeTerminalConflictPreserved' -or $Frame.newAttemptId -cne $Id -or $Context.inputs[$paths.Conflict] -cne $ActualFrameHash) { throw 'FreshAttemptScopeRejected' }
+    Assert-LeafProfileProbeKeys $Frame.archives @('controller', 'guest', 'preview', 'state', 'transport')
+    Assert-LeafProfileProbeKeys $CurrentBytes @('guest', 'preview', 'state', 'transport')
+    $archives = @{}; $digests = @{}
+    foreach ($name in $Frame.archives.Keys) {
+        $archive = $Frame.archives[$name]
+        Assert-LeafProfileProbeKeys $archive @('sha256', 'base64')
+        if ($archive.sha256 -isnot [string] -or $archive.sha256 -cnotmatch '^[A-Fa-f0-9]{64}$' -or $archive.base64 -isnot [string] -or $archive.base64.Length -gt 8MB) { throw 'ConflictArchiveShapeRejected' }
+        $archives[$name] = [Convert]::FromBase64String($archive.base64)
+        $digests[$name] = Get-LeafProfileHash $archives[$name]
+        if (-not $archives[$name].Length -or $digests[$name] -ine $archive.sha256) { throw 'ConflictArchiveDigestChanged' }
+        if ($name -cne 'controller' -and ($CurrentBytes[$name] -isnot [byte[]] -or [Convert]::ToBase64String($CurrentBytes[$name]) -cne [Convert]::ToBase64String($archives[$name]))) { throw 'OriginalConflictEvidenceChanged' }
+    }
+    $oldPlan = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($archives.preview)) -AsHashtable -NoEnumerate -DateKind String
+    $oldState = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($archives.state)) -AsHashtable -NoEnumerate -DateKind String
+    $transport = ConvertFrom-Json -InputObject ([Text.Encoding]::UTF8.GetString($archives.transport)) -AsHashtable -NoEnumerate -DateKind String
+    Assert-LeafProfileProbeKeys $oldPlan @((New-LeafProfileProbePlan $Context $Candidate $Id).Keys)
+    Assert-LeafProfileProbeKeys $oldState @('schemaVersion', 'owner', 'nonce', 'previewSha256', 'phase', 'guestProbeRequests', 'verificationSha256')
+    Assert-LeafProfileProbeKeys $oldPlan.sources @($Context.sources.Keys)
+    $originalPaths = @{ preview = $paths.OriginalPreview; state = $paths.OriginalState; transport = $paths.OriginalTransport }
+    $extraInputs = @($paths.Conflict) + @($originalPaths.Values)
+    Assert-LeafProfileProbeKeys $oldPlan.inputs @($Context.inputs.Keys | Where-Object { $_ -cnotin $extraInputs })
+    foreach ($name in $originalPaths.Keys) { if ($Context.inputs[$originalPaths[$name]] -cne $digests[$name]) { throw 'FrozenOriginalEvidenceBindingChanged' } }
+    foreach ($path in $oldPlan.inputs.Keys) { if ([string]$oldPlan.inputs[$path] -cnotmatch '^[A-F0-9]{64}$' -or $oldPlan.inputs[$path] -cne $Context.inputs[$path]) { throw 'OriginalProbeInputChanged' } }
+    foreach ($path in $oldPlan.sources.Keys) { if ([string]$oldPlan.sources[$path] -cnotmatch '^[A-F0-9]{64}$' -or ($path -cne 'avd/Test-ProfileNetwork.ps1' -and $oldPlan.sources[$path] -cne $Context.sources[$path])) { throw 'OriginalProbeDependencyChanged' } }
+    if ($oldPlan.sources['avd/Test-ProfileNetwork.ps1'] -cne $digests.controller -or $oldPlan.sources['avd/Test-ProfileNetworkGuest.ps1'] -cne $digests.guest -or $Context.sources['avd/Test-ProfileNetworkGuest.ps1'] -cne $digests.guest) { throw 'OriginalProbeSourceArchiveChanged' }
+    if ($oldPlan.owner -cne 'avd.profile-network.probe' -or [string]$oldPlan.nonce -cnotmatch '^[a-f0-9]{32}$' -or $oldPlan.nonce -ceq $Id -or $oldPlan.networkPreviewSha256 -cne $Context.networkPreviewSha256 -or $oldPlan.targetSha256 -cne (Get-LeafProfileProbeDigest $Context.target) -or $oldPlan.bindingSha256 -cne (Get-LeafProfileProbeDigest $Context.network.binding) -or [string]$oldPlan.candidateSha256 -cnotmatch '^[A-F0-9]{64}$' -or $oldState.owner -cne $oldPlan.owner -or $oldState.nonce -cne $oldPlan.nonce -or $oldState.previewSha256 -cne $digests.preview -or $oldState.phase -cne 'Unknown' -or $oldState.verificationSha256 -isnot [string] -or $oldState.verificationSha256 -cne '') { throw 'OriginalRejectedAttemptBindingChanged' }
+    if ($transport.status -cne 'ReadOnlyProbeBlockedByExistingRunCommandExecution' -or $transport.originalProbePreviewSha256 -cne $digests.preview -or $transport.originalProbeStateSha256 -cne $digests.state -or $transport.nonce -cne $oldPlan.nonce -or -not (Test-LeafProfileEqual $transport.sourceSet $oldPlan.sources) -or -not (Test-LeafProfileEqual $transport.inputDigests $oldPlan.inputs) -or $transport.nativeErrorCode -cne 'Conflict' -or $transport.nativeReason -cne 'RunCommandExtensionExecutionAlreadyInProgress') { throw 'OriginalRejectionTransportChanged' }
+    foreach ($pair in @(@($Frame.schemaVersion, 1), @($Frame.configurationWritesAllowed, 0), @($Frame.freshNativeActionLimit, 1), @($oldPlan.schemaVersion, 1), @($oldPlan.configurationMutationRequests, 0), @($oldPlan.guestProbeRequestLimit, 1), @($oldState.schemaVersion, 1), @($oldState.guestProbeRequests, 1), @($transport.nativeActionAttempts, 1), @($transport.nativeHttpStatus, 409), @($transport.newGuestProbeRequestsAfterRejection, 0), @($transport.configurationMutationRequests, 0))) {
+        if (($pair[0] -isnot [int] -and $pair[0] -isnot [long]) -or $pair[0] -ne $pair[1]) { throw 'ConflictIntegerControlRejected' }
+    }
+    foreach ($value in @($Frame.newReadonlyAttemptExplicitlyRequested, $Frame.oldJournalMustRemainUnchanged, $transport.probeResultNotRecovered, $transport.dnsTcpAcceptanceNotEstablished, $transport.defaultHostFalseFlagsAreNotNetworkFailureEvidence, $transport.existingRunCommandNotCancelledOrBypassed, $transport.originalProbeStateUnchanged)) { if ($value -isnot [bool] -or -not $value) { throw 'ConflictPreservationControlRejected' } }
+    foreach ($value in @($Frame.vmRestartOrCancellationAllowed, $oldPlan.fullWorkloadAcceptance, $transport.fullWorkloadAcceptance)) { if ($value -isnot [bool] -or $value) { throw 'ConflictMutationControlRejected' } }
+    Assert-LeafProfileProbeConflictMetadata $transport.nativeStatusMetadata $Frame.nativeFailure $Candidate.vmId $Now
+    $terminal = @($transport.nativeStatusMetadata | Where-Object { $_.status.value -ceq 'Failed' -and $_.subStatus.value -ceq 'Conflict' })
+    if ($terminal.Count -ne 1 -or -not (Test-LeafProfileEqual $terminal[0] $Frame.nativeFailure)) { throw 'ArchivedTerminalConflictChanged' }
+    $arguments = @('monitor', 'activity-log', 'list', '--resource-id', $Candidate.vmId, '--subscription', $Context.target.subscriptionId, '--offset', '4h', '--select', 'resourceId', 'eventTimestamp', 'operationName', 'status', 'subStatus', 'correlationId', '--max-events', '50')
+    $metadata = & $ReadActivity $arguments
+    Assert-LeafProfileProbeConflictMetadata $metadata $Frame.nativeFailure $Candidate.vmId $Now
 }
 
 function Read-LeafProfileProbeMarker {
@@ -497,12 +581,153 @@ function Test-LeafProfileProbeOffline {
     $testRuntime.GuestProbeRequests = 0
     $output = Invoke-LeafProfileProbeRun $plan $previewHash $fixture.state $fixture.verification $arguments $data $testRuntime
     if ($output.Succeeded -or $output.Mode -cne 'NoChange' -or $output.GuestProbeRequests -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count -ne 1 -or $fixture.nativeCalls) { throw 'SyntheticNegativeReplayGuardFailed' }; $checks++
+    $freshId = 'b' * 32; $now = [DateTimeOffset]'2026-01-01T12:00:00Z'
+    $paths = Get-LeafProfileProbePaths @{ AttemptId = $freshId; ConflictSha256 = ('e' * 64) }
+    if ((Get-LeafProfileProbePaths @{}).State -cne 'private/avd/profile-network-probe-state.json' -or $paths.Preview -cne ('private/avd/profile-network-probe-' + $freshId + '-preview.json') -or $paths.State -cne ('private/avd/profile-network-probe-' + $freshId + '-state.json') -or $paths.Verification -cne ('private/avd/profile-network-probe-' + $freshId + '-verification.json') -or $paths.Lock -cne ('private/avd/profile-network-probe-' + $freshId + '.lock')) { throw 'SyntheticAttemptNamespaceFailed' }; $checks++
+    foreach ($parameters in @(@{ AttemptId = $freshId }, @{ ConflictSha256 = ('e' * 64) }, @{ AttemptId = $freshId; ConflictSha256 = ('e' * 64); CheckOnly = $true }, @{ AttemptId = ('B' * 32); ConflictSha256 = ('e' * 64) }, @{ AttemptId = $freshId; ConflictSha256 = 'invalid' }, @{ AttemptId = ''; ConflictSha256 = ('e' * 64) })) {
+        $rejected = $false; try { $null = Get-LeafProfileProbePaths $parameters } catch { $rejected = $true }
+        if (-not $rejected) { throw 'SyntheticAttemptArgumentGuardFailed' }; $checks++
+    }
+    $originalContext = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $context) -AsHashtable -NoEnumerate -DateKind String
+    $bytes = @{ controller = [Text.Encoding]::UTF8.GetBytes('synthetic original controller'); guest = [Text.Encoding]::UTF8.GetBytes('synthetic frozen guest') }
+    $originalContext.sources = [ordered]@{ 'avd/Test-ProfileNetwork.ps1' = Get-LeafProfileHash $bytes.controller; 'avd/Test-ProfileNetworkGuest.ps1' = Get-LeafProfileHash $bytes.guest; 'identity/Target.ps1' = ('D' * 64) }
+    $originalContext.inputs = [ordered]@{ '.env' = ('B' * 64); 'private/avd/profile-network-preview.json' = $context.networkPreviewSha256 }
+    $originalPlan = New-LeafProfileProbePlan $originalContext $candidate $nonce; $originalPlan.candidateSha256 = 'F' * 64
+    $bytes.preview = [Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $originalPlan))
+    $originalState = @{ schemaVersion = 1; owner = $originalPlan.owner; nonce = $nonce; previewSha256 = Get-LeafProfileHash $bytes.preview; phase = 'Unknown'; guestProbeRequests = 1; verificationSha256 = '' }
+    $bytes.state = [Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $originalState))
+    $failure = @{ resourceId = $candidate.vmId; eventTimestamp = '2026-01-01T11:00:00Z'; operationName = @{ value = 'Microsoft.Compute/virtualMachines/runCommand/action' }; status = @{ value = 'Failed' }; subStatus = @{ value = 'Conflict' }; correlationId = '00000000-0000-0000-0000-000000000003'; category = @{ value = 'Administrative' } }
+    $started = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $failure) -AsHashtable -NoEnumerate -DateKind String
+    $started.eventTimestamp = '2026-01-01T10:59:00Z'; $started.status.value = 'Started'; $started.subStatus.value = ''
+    $transport = @{ status = 'ReadOnlyProbeBlockedByExistingRunCommandExecution'; sourceCommit = 'be49377'; originalProbePreviewSha256 = $originalState.previewSha256; originalProbeStateSha256 = Get-LeafProfileHash $bytes.state; nonce = $nonce; sourceSet = $originalPlan.sources; inputDigests = $originalPlan.inputs; nativeActionAttempts = 1; nativeHttpStatus = 409; nativeErrorCode = 'Conflict'; nativeReason = 'RunCommandExtensionExecutionAlreadyInProgress'; nativeStatusMetadata = @($started, $failure); probeResultNotRecovered = $true; dnsTcpAcceptanceNotEstablished = $true; defaultHostFalseFlagsAreNotNetworkFailureEvidence = $true; existingRunCommandNotCancelledOrBypassed = $true; newGuestProbeRequestsAfterRejection = 0; originalProbeStateUnchanged = $true; configurationMutationRequests = 0; fullWorkloadAcceptance = $false }
+    $bytes.transport = [Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $transport))
+    $frame = @{ schemaVersion = 1; scope = 'FreshReadOnlyDiagnosticAfterProvenTerminalConflict'; status = 'OriginalProbeTerminalConflictPreserved'; archives = @{}; nativeFailure = $failure; newAttemptId = $freshId; newReadonlyAttemptExplicitlyRequested = $true; configurationWritesAllowed = 0; vmRestartOrCancellationAllowed = $false; oldJournalMustRemainUnchanged = $true; freshNativeActionLimit = 1 }
+    foreach ($name in $bytes.Keys) { $frame.archives[$name] = @{ sha256 = Get-LeafProfileHash $bytes[$name]; base64 = [Convert]::ToBase64String($bytes[$name]) } }
+    $frameHash = Get-LeafProfileProbeDigest $frame
+    $freshContext = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $originalContext) -AsHashtable -NoEnumerate -DateKind String
+    $freshContext.sources['avd/Test-ProfileNetwork.ps1'] = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes('synthetic changed controller'))
+    $freshContext.inputs[$paths.Conflict] = $frameHash
+    foreach ($name in @('preview', 'state', 'transport')) { $freshContext.inputs[$paths[('Original' + $name)]] = Get-LeafProfileHash $bytes[$name] }
+    $currentBytes = @{}; foreach ($name in @('guest', 'preview', 'state', 'transport')) { $currentBytes[$name] = $bytes[$name] }
+    $activity = @{ rows = @($started, $failure); reads = 0; arguments = @() }
+    $readActivity = { param([string[]]$Arguments) $activity.reads++; $activity.arguments = $Arguments; return ,$activity.rows }
+    $fixture.events.Clear()
+    Assert-LeafProfileProbeFreshAttempt $frame $frameHash.ToLowerInvariant() $frameHash $freshId $freshContext $candidate $currentBytes $readActivity $now
+    if ($activity.reads -ne 1 -or -not (Test-LeafProfileEqual $activity.arguments @('monitor', 'activity-log', 'list', '--resource-id', $candidate.vmId, '--subscription', $context.target.subscriptionId, '--offset', '4h', '--select', 'resourceId', 'eventTimestamp', 'operationName', 'status', 'subStatus', 'correlationId', '--max-events', '50'))) { throw 'SyntheticFreshConflictReadFailed' }; $checks++
+    foreach ($case in @('FrameHash', 'MissingFrame', 'ArchiveHash', 'ControllerArchive', 'GuestArchive', 'PreviewBytes', 'StateBytes', 'TransportBytes', 'GuestBytes', 'FrozenMixup', 'FrozenFrame', 'FrozenOriginal', 'Dependency', 'Environment', 'Network', 'Target', 'Binding', 'Correlation', 'NativeStatus', 'NativeResource', 'NativeOperation', 'Scope', 'Status', 'Request', 'Boolean', 'Limit', 'LimitType', 'Writes', 'Restart', 'OldNonce', 'OtherAttempt')) {
+        $badFrame = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $frame) -AsHashtable -NoEnumerate -DateKind String
+        $badContext = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $freshContext) -AsHashtable -NoEnumerate -DateKind String
+        $badBytes = @{}; foreach ($name in $currentBytes.Keys) { $badBytes[$name] = $currentBytes[$name].Clone() }
+        $id = $freshId
+        switch ($case) {
+            MissingFrame { $badFrame = $null }
+            ArchiveHash { $badFrame.archives.controller.sha256 = '0' * 64 }
+            ControllerArchive { $changedBytes = [Text.Encoding]::UTF8.GetBytes('synthetic other controller'); $badFrame.archives.controller = @{ sha256 = Get-LeafProfileHash $changedBytes; base64 = [Convert]::ToBase64String($changedBytes) } }
+            GuestArchive { $badBytes.guest = [Text.Encoding]::UTF8.GetBytes('synthetic other guest'); $badFrame.archives.guest = @{ sha256 = Get-LeafProfileHash $badBytes.guest; base64 = [Convert]::ToBase64String($badBytes.guest) } }
+            PreviewBytes { $badBytes.preview = $badBytes.state }
+            StateBytes { $badBytes.state = $badBytes.preview }
+            TransportBytes { $badBytes.transport = $badBytes.state }
+            GuestBytes { $badBytes.guest = $badBytes.preview }
+            FrozenMixup { $badContext.inputs[$paths.OriginalPreview] = $badContext.networkPreviewSha256 }
+            FrozenFrame { $badContext.inputs[$paths.Conflict] = '0' * 64 }
+            FrozenOriginal { $badContext.inputs[$paths.OriginalState] = '0' * 64 }
+            Dependency { $badContext.sources['identity/Target.ps1'] = 'E' * 64 }
+            Environment { $badContext.inputs['.env'] = 'E' * 64 }
+            Network { $badContext.networkPreviewSha256 = 'E' * 64 }
+            Target { $badContext.target.subscriptionId = $target.tenantId }
+            Binding { $badContext.network.binding.subnetId += '-other' }
+            Correlation { $badFrame.nativeFailure.correlationId = '00000000-0000-0000-0000-000000000004' }
+            NativeStatus { $badFrame.nativeFailure.status.value = 'Succeeded' }
+            NativeResource { $badFrame.nativeFailure.resourceId += '-other' }
+            NativeOperation { $badFrame.nativeFailure.operationName.value = 'different' }
+            Scope { $badFrame.scope = 'different' }
+            Status { $badFrame.status = 'different' }
+            Request { $badFrame.newReadonlyAttemptExplicitlyRequested = $false }
+            Boolean { $badFrame.oldJournalMustRemainUnchanged = 'true' }
+            Limit { $badFrame.freshNativeActionLimit = 2 }
+            LimitType { $badFrame.freshNativeActionLimit = '1' }
+            Writes { $badFrame.configurationWritesAllowed = '0' }
+            Restart { $badFrame.vmRestartOrCancellationAllowed = $true }
+            OldNonce { $badFrame.newAttemptId = $nonce; $id = $nonce }
+            OtherAttempt { $id = 'c' * 32 }
+        }
+        $actual = Get-LeafProfileProbeDigest $badFrame; $expected = if ($case -ceq 'FrameHash') { '0' * 64 } else { $actual }
+        if ($case -cne 'FrozenFrame') { $badContext.inputs[$paths.Conflict] = $actual }
+        $activity.reads = 0; $rejected = $false
+        try { Assert-LeafProfileProbeFreshAttempt $badFrame $expected $actual $id $badContext $candidate $badBytes $readActivity $now } catch { $rejected = $true }
+        if (-not $rejected -or $activity.reads -or $fixture.nativeCalls -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count) { throw ('SyntheticConflictInputGuardFailed:' + $case) }; $checks++
+    }
+    foreach ($case in @('OldPhase', 'OldRequestType', 'OldVerification', 'TransportStatus', 'TransportLimit', 'TransportSources', 'TransportInputs', 'TransportSuccess')) {
+        $badFrame = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $frame) -AsHashtable -NoEnumerate -DateKind String
+        $badContext = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $freshContext) -AsHashtable -NoEnumerate -DateKind String
+        $badState = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $originalState) -AsHashtable -NoEnumerate -DateKind String
+        $badTransport = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $transport) -AsHashtable -NoEnumerate -DateKind String
+        $badBytes = $currentBytes.Clone()
+        switch ($case) {
+            OldPhase { $badState.phase = 'Complete' }
+            OldRequestType { $badState.guestProbeRequests = '1' }
+            OldVerification { $badState.verificationSha256 = 'E' * 64 }
+            TransportStatus { $badTransport.status = 'different' }
+            TransportLimit { $badTransport.nativeActionAttempts = 2 }
+            TransportSources { $badTransport.sourceSet['identity/Target.ps1'] = 'E' * 64 }
+            TransportInputs { $badTransport.inputDigests['.env'] = 'E' * 64 }
+            TransportSuccess { $badTransport.nativeStatusMetadata[0].status.value = 'Succeeded' }
+        }
+        $badBytes.state = [Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $badState)); $badTransport.originalProbeStateSha256 = Get-LeafProfileHash $badBytes.state
+        $badBytes.transport = [Text.Encoding]::UTF8.GetBytes((Get-LeafProfileProbeJson $badTransport))
+        foreach ($name in @('state', 'transport')) { $badFrame.archives[$name] = @{ sha256 = Get-LeafProfileHash $badBytes[$name]; base64 = [Convert]::ToBase64String($badBytes[$name]) }; $badContext.inputs[$paths[('Original' + $name)]] = Get-LeafProfileHash $badBytes[$name] }
+        $actual = Get-LeafProfileProbeDigest $badFrame; $badContext.inputs[$paths.Conflict] = $actual
+        $activity.reads = 0; $rejected = $false
+        try { Assert-LeafProfileProbeFreshAttempt $badFrame $actual $actual $freshId $badContext $candidate $badBytes $readActivity $now } catch { $rejected = $true }
+        if (-not $rejected -or $activity.reads -or $fixture.nativeCalls) { throw ('SyntheticOriginalRejectionGuardFailed:' + $case) }; $checks++
+    }
+    foreach ($case in @('Missing', 'NotArray', 'Capped', 'OtherCorrelation', 'Resource', 'Operation', 'Timestamp', 'Status', 'Duplicate', 'Success', 'Accepted', 'Pending', 'Started', 'Stale', 'Future')) {
+        $activity.rows = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson @($failure)) -AsHashtable -NoEnumerate -DateKind String
+        $clock = $now
+        switch ($case) {
+            Missing { $activity.rows = @() }
+            NotArray { $activity.rows = $failure }
+            Capped { $activity.rows = @(1..50 | ForEach-Object { $failure }) }
+            OtherCorrelation { $activity.rows[0].correlationId = '00000000-0000-0000-0000-000000000004' }
+            Resource { $activity.rows[0].resourceId += '-other' }
+            Operation { $activity.rows[0].operationName.value = 'different' }
+            Timestamp { $activity.rows[0].eventTimestamp = '2026-01-01T11:01:00Z' }
+            Status { $activity.rows[0].status.value = 'Started' }
+            Duplicate { $activity.rows += $failure }
+            Stale { $clock = $now.AddHours(5) }
+            Future { $clock = $now.AddHours(-2) }
+        }
+        if ($case -cin @('Success', 'Accepted', 'Pending', 'Started')) {
+            $extra = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $failure) -AsHashtable -NoEnumerate -DateKind String
+            $extra.eventTimestamp = '2026-01-01T11:01:00Z'; $extra.status.value = $case; $extra.subStatus.value = ''; $activity.rows += $extra
+        }
+        $activity.reads = 0; $rejected = $false
+        try { Assert-LeafProfileProbeFreshAttempt $frame $frameHash $frameHash $freshId $freshContext $candidate $currentBytes $readActivity $clock } catch { $rejected = $true }
+        if (-not $rejected -or $activity.reads -ne $(if ($case -cin @('Stale', 'Future')) { 0 } else { 1 }) -or $fixture.nativeCalls) { throw ('SyntheticLiveConflictGuardFailed:' + $case) }; $checks++
+    }
+    $freshPlan = New-LeafProfileProbePlan $freshContext $candidate $freshId; $freshHash = Get-LeafProfileProbeDigest $freshPlan
+    $freshArguments = @(Get-LeafProfileProbeActionArguments $freshContext $candidate $freshId 'C:\synthetic\Test-ProfileNetworkGuest.ps1')
+    $freshResult = ConvertFrom-Json -InputObject (Get-LeafProfileProbeJson $result) -AsHashtable -NoEnumerate -DateKind String; $freshResult.nonce = $freshId
+    $fixture.reply = @{ value = @(@{ code = 'ComponentStatus/StdOut/succeeded'; message = 'LEAFIT_PROFILE_NETWORK_PROBE=' + (Get-LeafProfileProbeJson $freshResult) }) }
+    $fixture.state = $null; $fixture.verification = $null; $fixture.events.Clear(); $data.expected.Clear(); $data.paths = $paths; $testRuntime.GuestProbeRequests = 0
+    $output = Invoke-LeafProfileProbeRun $freshPlan $freshHash $null $null $freshArguments $data $testRuntime
+    if (-not $output.Succeeded -or $output.GuestProbeRequests -ne 1 -or $fixture.state.nonce -cne $freshId -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count -ne 1) { throw 'SyntheticFreshOneShotFailed' }; $checks++
+    $testRuntime.GuestProbeRequests = 0
+    $output = Invoke-LeafProfileProbeRun $freshPlan $freshHash $fixture.state $fixture.verification $freshArguments $data $testRuntime
+    if ($output.Mode -cne 'NoChange' -or -not $output.RetainedResult -or $output.GuestProbeRequests -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count -ne 1) { throw 'SyntheticFreshNoChangeFailed' }; $checks++
+    $fixture.state = $null; $fixture.verification = $null; $fixture.events.Clear(); $data.expected.Clear(); $fixture.transportFailure = $true; $testRuntime.GuestProbeRequests = 0
+    $rejected = $false; try { $null = Invoke-LeafProfileProbeRun $freshPlan $freshHash $null $null $freshArguments $data $testRuntime } catch { $rejected = $true }
+    if (-not $rejected -or $fixture.state.phase -cne 'Unknown' -or $testRuntime.GuestProbeRequests -ne 1 -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count -ne 1) { throw 'SyntheticFreshConflictStopFailed' }; $checks++
+    $testRuntime.GuestProbeRequests = 0; $rejected = $false
+    try { $null = Invoke-LeafProfileProbeRun $freshPlan $freshHash $fixture.state $null $freshArguments $data $testRuntime } catch { $rejected = $true }
+    if (-not $rejected -or $testRuntime.GuestProbeRequests -or @($fixture.events | Where-Object { $_ -ceq 'Action' }).Count -ne 1 -or $fixture.nativeCalls) { throw 'SyntheticFreshUnknownReplayGuardFailed' }; $checks++
     return [pscustomobject]@{ OfflineChecksPassed = $true; Checks = $checks; NativeCalls = $fixture.nativeCalls; PrivateInputsRead = $false; ActualGuestProbeRequests = 0; ConfigurationMutationRequests = 0 }
 }
 
 $data = $null; $lock = $null
 try {
     if ($Run -and $CheckOnly) { throw 'ExclusiveDiagnosticModesRequired' }
+    $paths = Get-LeafProfileProbePaths $PSBoundParameters
     $imports = @(
         @{ path = 'avd/Deploy-ProfileStorage.ps1'; names = @('Invoke-LeafProfileProcess', 'Read-LeafProfileTarget', 'Get-LeafProfileHash', 'Get-LeafProfileFileHash', 'Test-LeafProfileEqual') },
         @{ path = 'identity/Target.ps1'; names = @('Read-LeafTargetSettings', 'Read-LeafPrivateTarget') },
@@ -513,7 +738,7 @@ try {
     if ($CheckOnly) { Test-LeafProfileProbeOffline; return }
     $data = @{
         root = $root; frozen = [ordered]@{}; handles = [Collections.Generic.List[IO.FileStream]]::new(); expected = @{}
-        paths = @{ Preview = 'private/avd/profile-network-probe-preview.json'; State = 'private/avd/profile-network-probe-state.json'; Verification = 'private/avd/profile-network-probe-verification.json'; Lock = 'private/avd/profile-network-probe.lock' }
+        paths = $paths
         sourcePaths = @('avd/Test-ProfileNetwork.ps1', 'avd/Test-ProfileNetworkGuest.ps1', 'avd/Deploy-ProfileNetwork.ps1', 'avd/profile-network.bicep', 'avd/profile-dns-link.bicep', 'avd/Deploy-ProfileStorage.ps1', 'avd/profile-storage.json', 'identity/Target.ps1', 'identity/Deploy-PilotCounterpart.ps1', 'nme/Deploy-TaskAutomationBlobNetwork.ps1', 'nme/Deploy-DesktopImages.ps1', 'nme/desktop-images.json')
     }
     Assert-LeafProfileProbePrivatePaths $data
@@ -540,12 +765,20 @@ try {
     $runtime.Gate = 'Member'
     $candidate = Read-LeafProfileProbeCandidate $context
     $runtime.Gate = 'Member'
+    if ($data.paths.ContainsKey('Conflict')) {
+        $runtime.Gate = 'Transport'
+        $frame = Read-LeafProfileProbeDocument (Join-Path $root $data.paths.Conflict)
+        $currentBytes = @{ guest = [IO.File]::ReadAllBytes((Join-Path $root 'avd/Test-ProfileNetworkGuest.ps1')) }
+        foreach ($name in @('preview', 'state', 'transport')) { $currentBytes[$name] = [IO.File]::ReadAllBytes((Join-Path $root $data.paths[('Original' + $name)])) }
+        Assert-LeafProfileProbeFreshAttempt $frame $ConflictSha256 $data.frozen[$data.paths.Conflict] $AttemptId $context $candidate $currentBytes { param([string[]]$Arguments) Read-LeafProfileProbeAz $Arguments }
+    }
     if ($data.expected.Preview) {
         $plan = Read-LeafProfileProbeDocument (Join-Path $root $data.paths.Preview)
+        if ($AttemptId -and $plan.nonce -cne $AttemptId) { throw 'FreshAttemptPreviewNonceChanged' }
         Assert-LeafProfileProbePlan $plan $context $candidate $data.expected.Preview $data.frozen[$data.paths.Preview]
     } else {
         if ($Run) { throw 'RecordedDiagnosticPreviewRequired' }
-        $plan = New-LeafProfileProbePlan $context $candidate ([guid]::NewGuid().ToString('N'))
+        $plan = New-LeafProfileProbePlan $context $candidate $(if ($AttemptId) { $AttemptId } else { [guid]::NewGuid().ToString('N') })
         $null = Save-LeafProfileProbeDocument 'Preview' $plan $data
     }
     Assert-LeafProfileProbeFrozenFiles $data
