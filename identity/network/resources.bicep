@@ -40,7 +40,7 @@ resource existingOutbound 'Microsoft.Network/natGateways@2024-05-01' existing = 
 }
 
 var domainRules = [
-  { name: 'AllowWorkloadDomainTcp', priority: 120, protocol: 'Tcp', ports: ['53', '88', '135', '389', '445', '464', '636', '3268', '3269', '49152-65535'] }
+  { name: 'AllowWorkloadDomainTcp', priority: 120, protocol: 'Tcp', ports: ['53', '88', '135', '389', '445', '464', '636', '3268', '3269', '9389', '49152-65535'] }
   { name: 'AllowWorkloadDomainUdp', priority: 130, protocol: 'Udp', ports: ['53', '88', '123', '389', '464'] }
 ]
 
