@@ -7,9 +7,12 @@ Default previews only. -Run requires -OperatorApproved and the sealed preview ha
 Only an originally identity-free member and one share-scoped Privileged Reader are
 eligible. Owned role removal precedes identity removal. Pending writes never replay.
 No peering, endpoint, VM start, ACL writer, file-content read or permanent admin exists.
+FileREST data roles use fileshares in their RBAC scope, not the management shares ID.
+-FileRestScopeRecovery requires the terminal original failure, verified cleanup and
+byte-exact original controller archive; it keeps a separate immutable evidence namespace.
 #>
 [CmdletBinding(PositionalBinding = $false)]
-param([switch]$Run, [switch]$OperatorApproved, [string]$PreviewSha256, [switch]$CheckOnly, [switch]$Remove, [switch]$Verify)
+param([switch]$Run, [switch]$OperatorApproved, [string]$PreviewSha256, [switch]$CheckOnly, [switch]$Remove, [switch]$Verify, [switch]$FileRestScopeRecovery)
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
 $VerbosePreference = $DebugPreference = $ProgressPreference = $InformationPreference = 'SilentlyContinue'
@@ -22,7 +25,38 @@ $runtime = @{ Gate = 'PublicHelpers'; IdentityWrites = 0; GrantRequests = 0; Del
 $sourcePaths = @('nme/Inspect-ProfileRootAclMember.ps1', 'nme/Test-ProfileRootAclMember.ps1', 'nme/Test-ProfileRootAcl.ps1', 'nme/Set-ProfileDiagnosticRead.ps1', 'avd/Deploy-ProfileStorage.ps1', 'avd/Test-ProfileNetwork.ps1', 'avd/Preview-VerifiedProfilePermissions.ps1', 'identity/Target.ps1', 'identity/Deploy-PilotCounterpart.ps1')
 $inputPaths = @('.env', 'private/avd/profile-permissions-proven-preview.json', 'private/avd/profile-authentication-handoff.json', 'private/avd/profile-network-preview.json')
 $paths = @{ Preview = 'private/avd/profile-root-acl-member-preview.json'; State = 'private/avd/profile-root-acl-member-state.json'; RoleState = 'private/avd/profile-root-acl-member-role-state.json'; RoleVerification = 'private/avd/profile-root-acl-member-role-verification.json'; RoleRemoval = 'private/avd/profile-root-acl-member-role-removal.json'; Preflight = 'private/avd/profile-root-acl-member-preflight.json'; PreflightIntent = 'private/avd/profile-root-acl-member-preflight-intent.json'; InspectionIntent = 'private/avd/profile-root-acl-member-inspection-intent.json'; Result = 'private/avd/profile-root-acl-member-result.json'; Lock = 'private/avd/profile-root-acl-member.lock' }
+if ($FileRestScopeRecovery) {
+    foreach ($kind in @($paths.Keys)) { $paths[$kind] = $paths[$kind].Replace('profile-root-acl-member', 'profile-root-acl-member-filerest') }
+    $inputPaths += @('private/avd/profile-root-acl-member-preview.json', 'private/avd/profile-root-acl-member-state.json', 'private/avd/profile-root-acl-member-role-state.json', 'private/avd/profile-root-acl-member-role-removal.json', 'private/avd/profile-root-acl-member-result.json', 'private/avd/profile-root-acl-member-inspection-intent.json', 'private/avd/profile-root-acl-member-controller-before-filerest.ps1')
+}
 $data = $lock = $null
+
+function Get-LeafMemberFileRestScope {
+    param([string]$ManagementShareId)
+    if ($ManagementShareId -cnotmatch '^/subscriptions/[a-fA-F0-9-]{36}/resourceGroups/[A-Za-z0-9_.-]+/providers/Microsoft.Storage/storageAccounts/[a-z0-9]{3,24}/fileServices/default/shares/profiles$') { throw 'ExactManagementShareIdRequired' }
+    return $ManagementShareId.Substring(0, $ManagementShareId.Length - 'shares/profiles'.Length) + 'fileshares/profiles'
+}
+
+function Assert-LeafMemberScopeRecovery {
+    param($Data)
+    $prior = Read-LeafProfileProbeDocument (Join-Path $Data.root 'private/avd/profile-root-acl-member-preview.json')
+    $result = Read-LeafProfileProbeDocument (Join-Path $Data.root 'private/avd/profile-root-acl-member-result.json')
+    $state = Read-LeafProfileProbeDocument (Join-Path $Data.root 'private/avd/profile-root-acl-member-state.json')
+    $roleState = Read-LeafProfileProbeDocument (Join-Path $Data.root 'private/avd/profile-root-acl-member-role-state.json')
+    $removal = Read-LeafProfileProbeDocument (Join-Path $Data.root 'private/avd/profile-root-acl-member-role-removal.json')
+    Assert-LeafMemberScopeRecoveryDocuments $prior $result $state $roleState $removal $Data.frozen
+    return $prior
+}
+
+function Assert-LeafMemberScopeRecoveryDocuments {
+    param($Prior, $Result, $State, $RoleState, $Removal, $Frozen)
+    $priorHash = $Frozen['private/avd/profile-root-acl-member-preview.json']
+    if ($Prior.owner -cne 'nme.profile-root-acl-member' -or $Prior.scope -ine $Prior.binding.shareId -or $Result.owner -cne $Prior.owner -or $Result.previewSha256 -cne $priorHash -or $Result.status -cne 'InspectionStoppedAllOwnedChangesRemoved' -or $Result.inspection.Status -cne 'Stopped' -or $Result.inspection.Reason -cne 'RootMetadataReadFailed' -or $Result.inspection.FileMetadataRequests -ne 1 -or $State.phase -cne 'Restored' -or $State.nonce -cne $Prior.nonce -or $State.previewSha256 -cne $priorHash -or $RoleState.phase -cne 'Removed' -or $RoleState.nonce -cne $Prior.nonce -or $RoleState.previewSha256 -cne $priorHash -or $RoleState.assignmentId -cne $Prior.assignmentId -or $Removal.nonce -cne $Prior.nonce -or $Removal.previewSha256 -cne $priorHash -or $Removal.assignmentId -cne $Prior.assignmentId -or $Removal.ownedAbsent -isnot [bool] -or -not $Removal.ownedAbsent -or $Removal.nativeAbsenceVerified -isnot [bool] -or -not $Removal.nativeAbsenceVerified -or $Result.roleRemovalSha256 -cne $Frozen['private/avd/profile-root-acl-member-role-removal.json']) { throw 'CompletedWrongScopeFailureAndCleanupRequired' }
+    foreach ($value in @($Result.roleBaselineRestored, $Result.originalIdentityAbsentRestored, $Result.allOtherVmPropertiesPreserved)) { if ($value -isnot [bool] -or -not $value) { throw 'OriginalAuditRestorationProofRequired' } }
+    if ($Frozen['private/avd/profile-root-acl-member-controller-before-filerest.ps1'] -cne $Prior.sources['nme/Inspect-ProfileRootAclMember.ps1']) { throw 'ExactOriginalControllerArchiveRequired' }
+    foreach ($path in $Prior.sources.Keys) { if ($path -cne 'nme/Inspect-ProfileRootAclMember.ps1' -and $Frozen[$path] -cne $Prior.sources[$path]) { throw 'UnchangedRecoveryGuestAndDependenciesRequired' } }
+    foreach ($path in $Prior.inputs.Keys) { if ($Frozen[$path] -cne $Prior.inputs[$path]) { throw 'OriginalRecoveryInputsChanged' } }
+}
 
 function Assert-LeafMemberAuditPaths {
     param($Data)
@@ -190,7 +224,7 @@ function Assert-LeafDiagnosticCurrent {
     Assert-LeafProfileContext $Plan $Model.account
     Assert-LeafMemberVmPreserved $Plan $Model.vm
     $prefix = '/subscriptions/' + $Plan.target.subscriptionId
-    if ($Plan.scope -ine $Plan.binding.shareId -or $Plan.scope -inotmatch ('^' + [regex]::Escape($prefix) + '/resourceGroups/[A-Za-z0-9_.-]+/providers/Microsoft.Storage/storageAccounts/[a-z0-9]{3,24}/fileServices/default/shares/profiles$') -or $Plan.assignmentId -cne ($Plan.scope + '/providers/Microsoft.Authorization/roleAssignments/' + $Plan.assignmentName) -or $Plan.roleDefinitionId -cne ($prefix + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole)) { throw 'ExactMemberShareReaderScopeRequired' }
+    if ($Plan.scope -cne (Get-LeafMemberFileRestScope $Plan.binding.shareId) -or $Plan.scope -inotmatch ('^' + [regex]::Escape($prefix) + '/resourceGroups/[A-Za-z0-9_.-]+/providers/Microsoft.Storage/storageAccounts/[a-z0-9]{3,24}/fileServices/default/fileshares/profiles$') -or $Plan.assignmentId -cne ($Plan.scope + '/providers/Microsoft.Authorization/roleAssignments/' + $Plan.assignmentName) -or $Plan.roleDefinitionId -cne ($prefix + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole)) { throw 'ExactMemberShareReaderScopeRequired' }
     $guid = [guid]::Empty
     if (-not [guid]::TryParseExact([string]$Plan.principal.principalId, 'D', [ref]$guid) -or $guid -eq [guid]::Empty -or $Model.vm.identity.type -cne 'SystemAssigned' -or $Model.vm.identity.principalId -ine $Plan.principal.principalId -or $Model.vm.identity.tenantId -ine $Plan.target.tenantId -or @($Model.vm.identity.userAssignedIdentities.Keys).Where({ $null -ne $_ }).Count) { throw 'ExactOwnedMemberIdentityRequired' }
     $permissions = Copy-LeafProfileValue $Model.role.permissions
@@ -213,17 +247,18 @@ function Get-LeafMemberRoleArguments {
 function Test-LeafMemberAclCore {
     $tenant = '00000000-0000-0000-0000-000000000001'; $subscription = '00000000-0000-0000-0000-000000000002'
     $vm = @{ id = '/subscriptions/' + $subscription + '/resourceGroups/rg-fixture/providers/Microsoft.Compute/virtualMachines/vm-fixture'; location = 'swedencentral'; tags = @{ 'managed-by' = 'bicep'; workload = 'identity' }; properties = @{ vmId = '00000000-0000-0000-0000-000000000003'; provisioningState = 'Succeeded'; osProfile = @{ computerName = 'fixture' } }; etag = 'fixture-original' }
-    $scope = '/subscriptions/' + $subscription + '/resourceGroups/rg-fixture/providers/Microsoft.Storage/storageAccounts/stfixture/fileServices/default/shares/profiles'
-    $plan = @{ vm = $vm; target = @{ tenantId = $tenant; subscriptionId = $subscription }; scope = $scope; binding = @{ shareId = $scope }; principal = @{ principalId = '00000000-0000-0000-0000-000000000004'; tenantId = $tenant; type = 'SystemAssigned' }; assignmentName = '00000000-0000-0000-0000-000000000005'; roleDefinitionId = '/subscriptions/' + $subscription + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole; nonce = 'a' * 32; baseline = @(); status = 'Ready' }
+    $managementScope = '/subscriptions/' + $subscription + '/resourceGroups/rg-fixture/providers/Microsoft.Storage/storageAccounts/stfixture/fileServices/default/shares/profiles'
+    $scope = Get-LeafMemberFileRestScope $managementScope
+    $plan = @{ vm = $vm; target = @{ tenantId = $tenant; subscriptionId = $subscription }; scope = $scope; binding = @{ shareId = $managementScope }; principal = @{ principalId = '00000000-0000-0000-0000-000000000004'; tenantId = $tenant; type = 'SystemAssigned' }; assignmentName = '00000000-0000-0000-0000-000000000005'; roleDefinitionId = '/subscriptions/' + $subscription + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole; nonce = 'a' * 32; baseline = @(); status = 'Ready' }
     $plan.assignmentId = $scope + '/providers/Microsoft.Authorization/roleAssignments/' + $plan.assignmentName
     $plan.role = @{ id = $plan.roleDefinitionId; roleName = 'Storage File Data Privileged Reader'; roleType = 'BuiltInRole'; permissions = @(@{ actions = @(); notActions = @(); dataActions = @('Microsoft.Storage/storageAccounts/fileServices/fileshares/files/read', 'Microsoft.Storage/storageAccounts/fileServices/readFileBackupSemantics/action'); notDataActions = @() }) }
     $vm.resources = @(@{ id = 'NON_CREDENTIAL_EXTENSION_REFERENCE'; etag = 'fixture-old'; properties = @{ provisioningState = 'Succeeded'; settings = @{ retained = 'fixture' } } })
     $current = Copy-LeafProfileValue $vm; $current.identity = $plan.principal; $current.etag = 'fixture-new'; $current.resources[0].etag = 'fixture-provider-rotated'
     $base = @{ plan = $plan; model = @{ account = @{ id = $subscription; tenantId = $tenant }; vm = $current; role = $plan.role; assignments = @() } }
     $checks = 0
-    foreach ($case in @('Valid', 'VmInstance', 'VmProperty', 'ExtensionSetting', 'WrongIdentity', 'UserAssigned', 'WideScope', 'WriteRole', 'RoleChanged')) {
+    foreach ($case in @('Valid', 'VmInstance', 'VmProperty', 'ExtensionSetting', 'WrongIdentity', 'UserAssigned', 'WideScope', 'ManagementScope', 'WriteRole', 'RoleChanged')) {
         $fixture = Copy-LeafProfileValue $base
-        switch ($case) { VmInstance { $fixture.model.vm.properties.vmId = $tenant }; VmProperty { $fixture.model.vm.properties.osProfile.computerName = 'changed' }; ExtensionSetting { $fixture.model.vm.resources[0].properties.settings.retained = 'changed' }; WrongIdentity { $fixture.model.vm.identity.principalId = $tenant }; UserAssigned { $fixture.model.vm.identity.userAssignedIdentities = @{ fixture = @{} } }; WideScope { $fixture.plan.scope = '/subscriptions/' + $subscription }; WriteRole { $fixture.model.role.permissions[0].dataActions += 'Microsoft.Storage/storageAccounts/fileServices/fileshares/files/write' }; RoleChanged { $fixture.model.role.roleName = 'Contributor' } }
+        switch ($case) { VmInstance { $fixture.model.vm.properties.vmId = $tenant }; VmProperty { $fixture.model.vm.properties.osProfile.computerName = 'changed' }; ExtensionSetting { $fixture.model.vm.resources[0].properties.settings.retained = 'changed' }; WrongIdentity { $fixture.model.vm.identity.principalId = $tenant }; UserAssigned { $fixture.model.vm.identity.userAssignedIdentities = @{ fixture = @{} } }; WideScope { $fixture.plan.scope = '/subscriptions/' + $subscription }; ManagementScope { $fixture.plan.scope = $managementScope }; WriteRole { $fixture.model.role.permissions[0].dataActions += 'Microsoft.Storage/storageAccounts/fileServices/fileshares/files/write' }; RoleChanged { $fixture.model.role.roleName = 'Contributor' } }
         $rejected = $false; try { Assert-LeafDiagnosticCurrent $fixture.plan $fixture.model } catch { $rejected = $true }
         if (($case -ceq 'Valid') -eq $rejected) { throw 'MemberAclCoreFixtureRejected' }; $checks++
     }
@@ -244,6 +279,13 @@ function Test-LeafMemberAclCore {
     $removed = @(Invoke-LeafDiagnosticLifecycle Remove $rolePlan (Copy-LeafProfileValue $fixture.state) $false '' $digest $factoryIo)
     $repeated = @(Invoke-LeafDiagnosticLifecycle Remove $rolePlan (Copy-LeafProfileValue $fixture.state) $false '' $digest $factoryIo)
     if ($created.Count -ne 1 -or $created[0] -cne 'GrantVerified' -or $removed.Count -ne 1 -or $removed[0] -cne 'Removed' -or $repeated.Count -ne 1 -or $repeated[0] -cne 'NoChange' -or $fixture.nativeCalls -ne 2) { throw 'ActualCallbackFactoryScopeOrOutputRejected' }; $checks++
+    $prior = @{ owner = 'nme.profile-root-acl-member'; scope = $managementScope; binding = @{ shareId = $managementScope }; nonce = 'b' * 32; assignmentId = 'NON_CREDENTIAL_ORIGINAL_ASSIGNMENT'; sources = @{ 'nme/Inspect-ProfileRootAclMember.ps1' = $digest; 'nme/Test-ProfileRootAclMember.ps1' = $digest }; inputs = @{ '.env' = $digest } }
+    $recovery = @{ prior = $prior; result = @{ owner = $prior.owner; previewSha256 = $digest; status = 'InspectionStoppedAllOwnedChangesRemoved'; inspection = @{ Status = 'Stopped'; Reason = 'RootMetadataReadFailed'; FileMetadataRequests = 1 }; roleRemovalSha256 = $digest; roleBaselineRestored = $true; originalIdentityAbsentRestored = $true; allOtherVmPropertiesPreserved = $true }; state = @{ phase = 'Restored'; nonce = $prior.nonce; previewSha256 = $digest }; roleState = @{ phase = 'Removed'; nonce = $prior.nonce; previewSha256 = $digest; assignmentId = $prior.assignmentId }; removal = @{ nonce = $prior.nonce; previewSha256 = $digest; assignmentId = $prior.assignmentId; ownedAbsent = $true; nativeAbsenceVerified = $true }; frozen = @{ 'private/avd/profile-root-acl-member-preview.json' = $digest; 'private/avd/profile-root-acl-member-role-removal.json' = $digest; 'private/avd/profile-root-acl-member-controller-before-filerest.ps1' = $digest; 'nme/Test-ProfileRootAclMember.ps1' = $digest; '.env' = $digest } }
+    foreach ($case in @('Valid', 'Nonce', 'Cleanup', 'Archive', 'Guest', 'Input', 'StringRestored')) {
+        $frame = Copy-LeafProfileValue $recovery
+        switch ($case) { Nonce { $frame.roleState.nonce = 'c' * 32 }; Cleanup { $frame.removal.nativeAbsenceVerified = $false }; Archive { $frame.frozen['private/avd/profile-root-acl-member-controller-before-filerest.ps1'] = 'B' * 64 }; Guest { $frame.frozen['nme/Test-ProfileRootAclMember.ps1'] = 'B' * 64 }; Input { $frame.frozen['.env'] = 'B' * 64 }; StringRestored { $frame.result.originalIdentityAbsentRestored = 'true' } }
+        $rejected = $false; try { Assert-LeafMemberScopeRecoveryDocuments $frame.prior $frame.result $frame.state $frame.roleState $frame.removal $frame.frozen } catch { $rejected = $true }; if (($case -ceq 'Valid') -eq $rejected) { throw 'ScopeRecoveryLineageFixtureRejected' }; $checks++
+    }
     $guest = & (Join-Path $root 'nme/Test-ProfileRootAclMember.ps1') -CheckOnly
     if ($guest.Status -cne 'OfflineChecksPassed') { throw 'MemberGuestChecksRequired' }
     [pscustomobject]@{ Status = 'OfflineChecksPassed'; ChecksPassed = ($checks + $guest.ChecksPassed); PrivateInputsRead = $false; IdentityWrites = 0; RoleWrites = 0; GuestRequests = 0 }
@@ -275,6 +317,7 @@ try {
     $runtime.Gate = 'ProvenScopeAndOriginalSources'
     $permission = Read-LeafProfileProbeDocument (Join-Path $root 'private/avd/profile-permissions-proven-preview.json')
     foreach ($path in $permission.inputsAndSourcesSha256.Keys) { Add-LeafMemberAuditFrozenFile $data $path; if ($data.frozen[$path] -cne $permission.inputsAndSourcesSha256[$path]) { throw 'OriginalProvenPermissionSourceChanged' } }
+    $priorAttempt = if ($FileRestScopeRecovery) { Assert-LeafMemberScopeRecovery $data } else { $null }
     $settings = Read-LeafProfileTarget $root; $data.settings = $settings; $data.context = Get-AzContext; Assert-LeafTargetContext $settings $data.context
     if ($permission.owner -cne 'avd.profile-permissions.proven-preview' -or $permission.pilot.originalGroupIdentityIndependentlyVerified -ne $true -or -not (Test-LeafProfileEqual $permission.target @{ tenantId = $settings.TARGET_TENANT_ID; subscriptionId = $settings.TARGET_SUBSCRIPTION_ID })) { throw 'ExactOriginalPilotPermissionScopeRequired' }
     $selectors = @{}
@@ -300,9 +343,11 @@ try {
     if (-not $data.expected.Preview) {
         if (-not (Test-LeafMemberIdentityAbsent $current) -or $current.properties.provisioningState -cne 'Succeeded') { throw 'OriginalIdentityMustBeAbsentAndVmStable' }
         $check = & (Join-Path $root 'avd/Preview-VerifiedProfilePermissions.ps1'); if ($check.Status -cne 'PreviewVerified' -or $check.Mode -cne 'NoChange') { throw 'FreshProvenPermissionReadbackRequired' }
-        $roles = Invoke-LeafProfileAzRead @('role', 'definition', 'list', '--name', $readerRole, '--scope', $permission.shareId, '--subscription', $plan.target.subscriptionId, '--query', '[].{id:id,roleName:roleName,roleType:roleType,permissions:permissions}')
+        $dataScope = Get-LeafMemberFileRestScope $permission.shareId
+        $roles = Invoke-LeafProfileAzRead @('role', 'definition', 'list', '--name', $readerRole, '--scope', $dataScope, '--subscription', $plan.target.subscriptionId, '--query', '[].{id:id,roleName:roleName,roleType:roleType,permissions:permissions}')
         if ($roles -isnot [array] -or $roles.Count -ne 1) { throw 'OneExactReadOnlyRoleRequired' }
-        $plan = @{ schemaVersion = 1; owner = 'nme.profile-root-acl-member'; nonce = [guid]::NewGuid().ToString('N'); target = $permission.target; vm = $current; binding = $binding; role = $roles[0]; roleDefinitionId = '/subscriptions/' + $permission.target.subscriptionId + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole; scope = $permission.shareId; assignmentName = [guid]::NewGuid().ToString(); baseline = @(); status = 'Ready'; sources = [ordered]@{}; inputs = [ordered]@{}; guestSourceSha256 = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes((Get-LeafMemberAuditGuestSource))); configurationScope = 'TemporaryIdentityAndShareReaderOnly'; noVmStarts = $true; noNetworkChanges = $true }
+        if ($priorAttempt -and ($priorAttempt.vm.id -ine $current.id -or $priorAttempt.vm.properties.vmId -ine $current.properties.vmId -or $priorAttempt.binding.shareId -ine $permission.shareId)) { throw 'RecoveryMustUseSameVmAndPhysicalShare' }
+        $plan = @{ schemaVersion = 1; owner = 'nme.profile-root-acl-member'; nonce = [guid]::NewGuid().ToString('N'); target = $permission.target; vm = $current; binding = $binding; role = $roles[0]; roleDefinitionId = '/subscriptions/' + $permission.target.subscriptionId + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole; scope = $dataScope; assignmentName = [guid]::NewGuid().ToString(); baseline = @(); status = 'Ready'; sources = [ordered]@{}; inputs = [ordered]@{}; guestSourceSha256 = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes((Get-LeafMemberAuditGuestSource))); configurationScope = 'TemporaryIdentityAndShareReaderOnly'; noVmStarts = $true; noNetworkChanges = $true; fileRestScopeRecovery = [bool]$FileRestScopeRecovery }
         $plan.assignmentId = $plan.scope + '/providers/Microsoft.Authorization/roleAssignments/' + $plan.assignmentName
         $assignmentRows = Invoke-LeafProfileAzRead (Get-LeafMemberRoleArguments List $plan)
         if ($assignmentRows -isnot [array]) { throw 'CompleteMemberShareAssignmentArrayRequired' }
