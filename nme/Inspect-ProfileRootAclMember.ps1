@@ -12,9 +12,12 @@ FileREST data roles use fileshares in their RBAC scope, not the management share
 byte-exact original controller archive; it keeps a separate immutable evidence namespace.
 -AuthorizationDiagnostic additionally requires the closed corrected-scope attempt and
 returns only fixed HTTP status/error-code metadata in a fresh one-attempt namespace.
+-SupervisedReadiness uses a fresh closed-diagnostic lineage. -Run -Stage Grant
+returns Settling; -Run -Stage Inspect inspects once after ten minutes, then cleans up.
+Fifteen minutes is a cleanup target, not automatic expiry. -Remove is the recovery path.
 #>
 [CmdletBinding(PositionalBinding = $false)]
-param([switch]$Run, [switch]$OperatorApproved, [string]$PreviewSha256, [switch]$CheckOnly, [switch]$Remove, [switch]$Verify, [switch]$FileRestScopeRecovery, [switch]$AuthorizationDiagnostic)
+param([switch]$Run, [switch]$OperatorApproved, [string]$PreviewSha256, [switch]$CheckOnly, [switch]$Remove, [switch]$Verify, [switch]$FileRestScopeRecovery, [switch]$AuthorizationDiagnostic, [switch]$SupervisedReadiness, [ValidateSet('Grant', 'Inspect')][string]$Stage)
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
 $VerbosePreference = $DebugPreference = $ProgressPreference = $InformationPreference = 'SilentlyContinue'
@@ -36,6 +39,10 @@ if ($AuthorizationDiagnostic) {
     $sourcePaths += 'nme/Test-ProfileRootAclAuthorization.ps1'
     $inputPaths += @('private/avd/profile-root-acl-member-filerest-preview.json', 'private/avd/profile-root-acl-member-filerest-state.json', 'private/avd/profile-root-acl-member-filerest-role-state.json', 'private/avd/profile-root-acl-member-filerest-role-removal.json', 'private/avd/profile-root-acl-member-filerest-result.json', 'private/avd/profile-root-acl-member-filerest-inspection-intent.json', 'private/avd/profile-root-acl-member-controller-before-authorization.ps1')
 }
+if ($SupervisedReadiness) {
+    foreach ($kind in @($paths.Keys)) { $paths[$kind] = $paths[$kind].Replace('profile-root-acl-member-authorization', 'profile-root-acl-member-supervised') }
+    $inputPaths += @('private/avd/profile-root-acl-member-authorization-preview.json', 'private/avd/profile-root-acl-member-authorization-state.json', 'private/avd/profile-root-acl-member-authorization-role-state.json', 'private/avd/profile-root-acl-member-authorization-role-removal.json', 'private/avd/profile-root-acl-member-authorization-result.json', 'private/avd/profile-root-acl-member-authorization-inspection-intent.json', 'private/avd/profile-root-acl-member-controller-before-supervised.ps1')
+}
 $data = $lock = $null
 
 function Get-LeafMemberFileRestScope {
@@ -45,28 +52,43 @@ function Get-LeafMemberFileRestScope {
 }
 
 function Assert-LeafMemberScopeRecovery {
-    param($Data, [switch]$CorrectedAttempt)
-    $stem = if ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-filerest' } else { 'private/avd/profile-root-acl-member' }
+    param($Data, [switch]$CorrectedAttempt, [switch]$AuthorizationAttempt)
+    $stem = if ($AuthorizationAttempt) { 'private/avd/profile-root-acl-member-authorization' } elseif ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-filerest' } else { 'private/avd/profile-root-acl-member' }
     $prior = Read-LeafProfileProbeDocument (Join-Path $Data.root ($stem + '-preview.json'))
     $result = Read-LeafProfileProbeDocument (Join-Path $Data.root ($stem + '-result.json'))
     $state = Read-LeafProfileProbeDocument (Join-Path $Data.root ($stem + '-state.json'))
     $roleState = Read-LeafProfileProbeDocument (Join-Path $Data.root ($stem + '-role-state.json'))
     $removal = Read-LeafProfileProbeDocument (Join-Path $Data.root ($stem + '-role-removal.json'))
-    Assert-LeafMemberScopeRecoveryDocuments $prior $result $state $roleState $removal $Data.frozen -CorrectedAttempt:$CorrectedAttempt
+    Assert-LeafMemberScopeRecoveryDocuments $prior $result $state $roleState $removal $Data.frozen -CorrectedAttempt:$CorrectedAttempt -AuthorizationAttempt:$AuthorizationAttempt
     return $prior
 }
 
 function Assert-LeafMemberScopeRecoveryDocuments {
-    param($Prior, $Result, $State, $RoleState, $Removal, $Frozen, [switch]$CorrectedAttempt)
-    $stem = if ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-filerest' } else { 'private/avd/profile-root-acl-member' }
-    $archive = if ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-controller-before-authorization.ps1' } else { 'private/avd/profile-root-acl-member-controller-before-filerest.ps1' }
-    $expectedScope = if ($CorrectedAttempt) { Get-LeafMemberFileRestScope $Prior.binding.shareId } else { $Prior.binding.shareId }
+    param($Prior, $Result, $State, $RoleState, $Removal, $Frozen, [switch]$CorrectedAttempt, [switch]$AuthorizationAttempt)
+    $stem = if ($AuthorizationAttempt) { 'private/avd/profile-root-acl-member-authorization' } elseif ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-filerest' } else { 'private/avd/profile-root-acl-member' }
+    $archive = if ($AuthorizationAttempt) { 'private/avd/profile-root-acl-member-controller-before-supervised.ps1' } elseif ($CorrectedAttempt) { 'private/avd/profile-root-acl-member-controller-before-authorization.ps1' } else { 'private/avd/profile-root-acl-member-controller-before-filerest.ps1' }
+    $expectedScope = if ($CorrectedAttempt -or $AuthorizationAttempt) { Get-LeafMemberFileRestScope $Prior.binding.shareId } else { $Prior.binding.shareId }
     $priorHash = $Frozen[$stem + '-preview.json']
     if ($Prior.owner -cne 'nme.profile-root-acl-member' -or $Prior.scope -ine $expectedScope -or $Result.owner -cne $Prior.owner -or $Result.previewSha256 -cne $priorHash -or $Result.status -cne 'InspectionStoppedAllOwnedChangesRemoved' -or $Result.inspection.Status -cne 'Stopped' -or $Result.inspection.Reason -cne 'RootMetadataReadFailed' -or $Result.inspection.FileMetadataRequests -ne 1 -or $State.phase -cne 'Restored' -or $State.nonce -cne $Prior.nonce -or $State.previewSha256 -cne $priorHash -or $RoleState.phase -cne 'Removed' -or $RoleState.nonce -cne $Prior.nonce -or $RoleState.previewSha256 -cne $priorHash -or $RoleState.assignmentId -cne $Prior.assignmentId -or $Removal.nonce -cne $Prior.nonce -or $Removal.previewSha256 -cne $priorHash -or $Removal.assignmentId -cne $Prior.assignmentId -or $Removal.ownedAbsent -isnot [bool] -or -not $Removal.ownedAbsent -or $Removal.nativeAbsenceVerified -isnot [bool] -or -not $Removal.nativeAbsenceVerified -or $Result.roleRemovalSha256 -cne $Frozen[$stem + '-role-removal.json']) { throw 'CompletedWrongScopeFailureAndCleanupRequired' }
     foreach ($value in @($Result.roleBaselineRestored, $Result.originalIdentityAbsentRestored, $Result.allOtherVmPropertiesPreserved)) { if ($value -isnot [bool] -or -not $value) { throw 'OriginalAuditRestorationProofRequired' } }
+    if ($AuthorizationAttempt -and ($Prior.authorizationDiagnostic -isnot [bool] -or -not $Prior.authorizationDiagnostic -or $Result.inspection.HttpStatus -ne 403 -or $Result.inspection.StorageErrorCode -cne 'AuthorizationPermissionMismatch')) { throw 'ClosedAuthorizationDiagnosticRequired' }
     if ($Frozen[$archive] -cne $Prior.sources['nme/Inspect-ProfileRootAclMember.ps1']) { throw 'ExactOriginalControllerArchiveRequired' }
     foreach ($path in $Prior.sources.Keys) { if ($path -cne 'nme/Inspect-ProfileRootAclMember.ps1' -and $Frozen[$path] -cne $Prior.sources[$path]) { throw 'UnchangedRecoveryGuestAndDependenciesRequired' } }
     foreach ($path in $Prior.inputs.Keys) { if ($Frozen[$path] -cne $Prior.inputs[$path]) { throw 'OriginalRecoveryInputsChanged' } }
+}
+
+function Get-LeafMemberReadinessWindow {
+    param($Plan, $State, [string]$PreviewHash, [datetimeoffset]$Now = [datetimeoffset]::UtcNow)
+    if ($State.phase -cne 'Settling' -or $State.owner -cne $Plan.owner -or $State.nonce -cne $Plan.nonce -or $State.previewSha256 -cne $PreviewHash -or $State.operatorApproved -isnot [bool] -or -not $State.operatorApproved) { throw 'ExactSupervisedSettlingStateRequired' }
+    $times = @{}
+    foreach ($field in @('auditStartedUtc', 'grantConfirmedUtc', 'inspectionNotBeforeUtc', 'cleanupTargetUtc')) {
+        $time = [datetimeoffset]::MinValue
+        if ($State[$field] -isnot [string] -or $State[$field] -cnotmatch '(?:Z|\+00:00)$' -or -not [datetimeoffset]::TryParse($State[$field], [ref]$time)) { throw 'ExplicitSupervisedUtcTimesRequired' }
+        $times[$field] = $time
+    }
+    if ($times.auditStartedUtc -gt $times.grantConfirmedUtc -or $times.grantConfirmedUtc -gt $Now -or $times.inspectionNotBeforeUtc -ne $times.grantConfirmedUtc.AddMinutes(10) -or $times.cleanupTargetUtc -ne $times.auditStartedUtc.AddMinutes(15)) { throw 'ExactSupervisedTimingRequired' }
+    $status = if ($Now -ge $times.cleanupTargetUtc) { 'CleanupRequired' } elseif ($Now -lt $times.inspectionNotBeforeUtc) { 'Settling' } else { 'Ready' }
+    return @{ Status = $status; InspectionNotBeforeUtc = $times.inspectionNotBeforeUtc.ToString('o'); CleanupTargetUtc = $times.cleanupTargetUtc.ToString('o') }
 }
 
 function Assert-LeafMemberAuditPaths {
@@ -117,11 +139,11 @@ function Get-LeafMemberAuditGuestSource {
 }
 
 function Invoke-LeafMemberAuditGuest {
-    param($Plan, $Data, [ValidateSet('Preflight', 'Inspect')][string]$Mode, [string]$PrincipalId)
+    param($Plan, $Data, [ValidateSet('Preflight', 'Inspect')][string]$Mode, [string]$PrincipalId, [string]$ExpiresUtc)
     $kind = if ($Mode -ceq 'Preflight') { 'PreflightIntent' } else { 'InspectionIntent' }
     if ($Data.expected[$kind]) { throw 'OriginalGuestIntentMustNotReplay' }
     $nonce = [guid]::NewGuid().ToString('N')
-    $packet = @{ Mode = $Mode; ComputerSha256 = $Plan.binding.computerSha256; DomainSha256 = $Plan.binding.domainSha256; AccountName = $Plan.binding.accountName; ShareName = 'profiles'; PrivateIp = $Plan.binding.privateIp; DomainSid = $Plan.binding.domainSid; PilotSidSha256 = $Plan.binding.pilotSidSha256; PrincipalId = $PrincipalId; Nonce = $nonce; ExpiresUtc = [datetimeoffset]::UtcNow.AddMinutes(9).ToString('o') }
+    $packet = @{ Mode = $Mode; ComputerSha256 = $Plan.binding.computerSha256; DomainSha256 = $Plan.binding.domainSha256; AccountName = $Plan.binding.accountName; ShareName = 'profiles'; PrivateIp = $Plan.binding.privateIp; DomainSid = $Plan.binding.domainSid; PilotSidSha256 = $Plan.binding.pilotSidSha256; PrincipalId = $PrincipalId; Nonce = $nonce; ExpiresUtc = $(if ($ExpiresUtc) { $ExpiresUtc } else { [datetimeoffset]::UtcNow.AddMinutes(9).ToString('o') }) }
     $source = Get-LeafMemberAuditGuestSource
     if ((Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes($source))) -cne $Plan.guestSourceSha256) { throw 'ComposedMemberGuestSourceChanged' }
     Save-LeafMemberAuditEvidence $Data $kind @{ owner = $Plan.owner; nonce = $nonce; previewSha256 = $Data.expected.Preview; sourceSha256 = $Plan.guestSourceSha256; vmId = $Plan.vm.id; vmInstanceId = $Plan.vm.properties.vmId; mode = $Mode; unknownOutcomeMustNotReplay = $true }
@@ -262,6 +284,113 @@ function Get-LeafMemberRoleArguments {
     return @($arguments) + @('--subscription', $Plan.target.subscriptionId)
 }
 
+function Test-LeafMemberSupervisedFlow {
+    param($Base, [string]$Digest)
+    $tokens = $syntax = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'nme/Inspect-ProfileRootAclMember.ps1'), [ref]$tokens, [ref]$syntax)
+    $main = @($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] })
+    if ($syntax.Count -or $main.Count -ne 1) { throw 'ActualSupervisedMainRequired' }
+    $statements = @($main[0].Body.Statements)
+    $start = @($statements | Where-Object { $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -ceq '$inspectSettled' })
+    if ($start.Count -ne 1) { throw 'ActualSupervisedStagesRequired' }
+    $runner = [scriptblock]::Create((@($statements | Where-Object { $_.Extent.StartOffset -ge $start[0].Extent.StartOffset } | ForEach-Object { $_.Extent.Text }) -join "`n"))
+    foreach ($case in @('Grant', 'Early', 'Success', 'ReadFailure', 'Late', 'CleanupFailure')) {
+        $check = & {
+            $plan = Copy-LeafProfileValue $Base.plan
+            $plan.owner = 'nme.profile-root-acl-member'; $plan.supervisedReadiness = $true
+            $data = @{ root = $root; Guard = { }; expected = @{ Preview = $Digest } }
+            $runtime = @{ Gate = 'Fixture'; IdentityWrites = 0; GrantRequests = 0; DeleteRequests = 0; GuestRequests = 0 }
+            $fixture = @{ vm = Copy-LeafProfileValue $plan.vm; rows = @(); documents = @{}; events = [Collections.Generic.List[string]]::new() }
+            $SupervisedReadiness = $true; $Stage = if ($case -ceq 'Grant') { 'Grant' } else { 'Inspect' }
+            $OperatorApproved = $true; $PreviewSha256 = $Digest
+            if ($case -cne 'Grant') {
+                $fixture.vm.identity = Copy-LeafProfileValue $plan.principal
+                $fixture.rows = @((Get-LeafDiagnosticOwned $plan))
+                $now = [datetimeoffset]::UtcNow
+                $started = if ($case -ceq 'Early') { $now.AddMinutes(-1) } elseif ($case -ceq 'Late') { $now.AddMinutes(-16) } else { $now.AddMinutes(-11) }
+                $state = @{ owner = $plan.owner; nonce = $plan.nonce; previewSha256 = $Digest; operatorApproved = $true; phase = 'Settling'; principalId = $plan.principal.principalId; auditStartedUtc = $started.ToString('o'); grantConfirmedUtc = $started.AddSeconds(10).ToString('o'); inspectionNotBeforeUtc = $started.AddMinutes(10).AddSeconds(10).ToString('o'); cleanupTargetUtc = $started.AddMinutes(15).ToString('o') }
+                $fixture.documents.State = Copy-LeafProfileValue $state
+                $fixture.documents.RoleState = @{ phase = 'Complete'; owner = $plan.owner; nonce = $plan.nonce; previewSha256 = $Digest; assignmentId = $plan.assignmentId; operatorApproved = $true; owned = Get-LeafDiagnosticOwned $plan }
+                $data.expected.State = 'FIXTURE_STATE'; $data.expected.RoleState = 'FIXTURE_ROLE_STATE'; $data.expected.PreflightIntent = 'FIXTURE_PREFLIGHT'
+            }
+            function Read-LeafMemberAuditVm { param($Plan) Copy-LeafProfileValue $fixture.vm }
+            function Read-LeafMemberRoleModel {
+                param($Plan)
+                if ($Plan.assignmentId -cne $plan.assignmentId) { throw 'FlowCallbackPlanLost' }
+                return @{ account = $Base.model.account; vm = Copy-LeafProfileValue $fixture.vm; role = $plan.role; assignments = @($fixture.rows) }
+            }
+            function Save-LeafMemberAuditEvidence {
+                param($Data, $Kind, $Value)
+                $fixture.documents[$Kind] = Copy-LeafProfileValue $Value
+                $Data.expected[$Kind] = 'FIXTURE_' + $Kind
+            }
+            function Read-LeafProfileProbeDocument {
+                param([string]$Path)
+                foreach ($kind in @('State', 'RoleState')) { if ([IO.Path]::GetFileName($Path) -ceq [IO.Path]::GetFileName($paths[$kind])) { return (Copy-LeafProfileValue $fixture.documents[$kind]) } }
+                throw 'UnexpectedFixtureDocumentRead'
+            }
+            function Invoke-LeafProfileAzRead {
+                param($Arguments)
+                if ($Arguments[0] -ceq 'account' -and $Arguments[1] -ceq 'show') { return $Base.model.account }
+                if ($Arguments[0] -ceq 'role' -and $Arguments[1] -ceq 'assignment' -and $Arguments[2] -ceq 'list') { return ,@($fixture.rows) }
+                throw 'UnexpectedFixtureNativeRead'
+            }
+            function Invoke-LeafProfileProcess {
+                param($Program, $Arguments)
+                if ($Program -cne 'az' -or $Arguments[0] -cne 'role' -or $Arguments[1] -cne 'assignment') { throw 'UnexpectedFixtureNativeMutation' }
+                if ($Arguments[2] -ceq 'create') {
+                    if ($fixture.documents.RoleState.phase -cne 'GrantPending') { throw 'FlowGrantIntentMissing' }
+                    $fixture.events.Add('CreateReader'); $fixture.rows = @((Get-LeafDiagnosticOwned $rolePlan))
+                } elseif ($Arguments[2] -ceq 'delete') {
+                    if ($fixture.documents.RoleState.phase -cne 'RemovePending') { throw 'FlowDeleteIntentMissing' }
+                    $fixture.events.Add('DeleteReader')
+                    if ($case -ceq 'CleanupFailure') { throw 'FixtureCleanupStopped' }
+                    $fixture.rows = @()
+                } else { throw 'UnexpectedFixtureRoleMutation' }
+                return @{ exitCode = 0; stdout = ''; stderr = '' }
+            }
+            function Set-LeafMemberAuditIdentity {
+                param($Plan, $Data, $Current, $Type)
+                $runtime.IdentityWrites++
+                if ($Type -ceq 'SystemAssigned') {
+                    if ($fixture.documents.State.phase -cne 'IdentityEnablePending') { throw 'FlowIdentityIntentMissing' }
+                    $fixture.events.Add('EnableIdentity'); $fixture.vm.identity = Copy-LeafProfileValue $plan.principal
+                } elseif ($Type -ceq 'None') {
+                    if ($fixture.documents.State.phase -cne 'IdentityRemovePending' -or $fixture.rows.Count) { throw 'FlowRoleBeforeIdentityRemovalRequired' }
+                    $fixture.events.Add('DisableIdentity'); [void]$fixture.vm.Remove('identity')
+                } else { throw 'UnexpectedFixtureIdentityMutation' }
+                return (Copy-LeafProfileValue $fixture.vm)
+            }
+            function Invoke-LeafMemberAuditGuest {
+                param($Plan, $Data, $Mode, $PrincipalId, $ExpiresUtc)
+                $runtime.GuestRequests++
+                if ($Mode -ceq 'Preflight') { $fixture.events.Add('Preflight'); return @{ Status = 'PreflightReady'; ExactMemberDomainVerified = $true; PrivateDnsVerified = $true; PrivateHttpsVerified = $true; FileMetadataRequests = 0 } }
+                if ($Mode -cne 'Inspect' -or $ExpiresUtc -cne $fixture.documents.State.cleanupTargetUtc) { throw 'FlowInspectionDeadlineChanged' }
+                $fixture.events.Add('Inspect')
+                if ($case -ceq 'ReadFailure') { throw 'FixtureReadStopped' }
+                return @{ Status = 'Inspected'; FileMetadataRequests = 2; RootAcl = @{ schemaVersion = 1 } }
+            }
+            $failed = $false
+            try { $output = @(& $runner) } catch { $failed = $true; $output = @() }
+            $events = @($fixture.events) -join ','
+            if ($case -ceq 'Grant') {
+                if ($failed -or $output.Count -ne 1 -or $output[0].Status -cne 'Settling' -or $events -cne 'Preflight,EnableIdentity,CreateReader' -or $fixture.documents.State.phase -cne 'Settling' -or $fixture.documents.RoleState.phase -cne 'Complete') { throw 'ActualSupervisedGrantFlowRejected' }
+            } elseif ($case -ceq 'Early') {
+                if ($failed -or $output.Count -ne 1 -or $output[0].Status -cne 'Settling' -or $events -or $runtime.IdentityWrites -or $runtime.GrantRequests -or $runtime.DeleteRequests -or $runtime.GuestRequests) { throw 'ActualEarlyInspectionMutatedOrRead' }
+            } elseif ($case -ceq 'CleanupFailure') {
+                if (-not $failed -or $events -cne 'Inspect,DeleteReader' -or $fixture.documents.RoleState.phase -cne 'RemovePending' -or $fixture.documents.State.phase -ceq 'Restored' -or (Test-LeafMemberIdentityAbsent $fixture.vm) -or $fixture.documents.ContainsKey('Result')) { throw 'UncertainCleanupMustRemainPending' }
+            } else {
+                $expectedEvents = if ($case -ceq 'Late') { 'DeleteReader,DisableIdentity' } else { 'Inspect,DeleteReader,DisableIdentity' }
+                $expectedStatus = if ($case -ceq 'Success') { 'RootAclInspectedAllOwnedChangesRemoved' } else { 'InspectionStoppedAllOwnedChangesRemoved' }
+                if ($failed -or $output.Count -ne 1 -or $output[0].Status -cne $expectedStatus -or $events -cne $expectedEvents -or $fixture.documents.State.phase -cne 'Restored' -or $fixture.documents.RoleState.phase -cne 'Removed' -or -not (Test-LeafMemberIdentityAbsent $fixture.vm) -or $runtime.GrantRequests) { throw 'ActualSupervisedCleanupFlowRejected' }
+            }
+            return $true
+        }
+        if ($check -isnot [bool] -or -not $check) { throw 'OneSupervisedFlowResultRequired' }
+    }
+    return 6
+}
+
 function Test-LeafMemberAclCore {
     $tenant = '00000000-0000-0000-0000-000000000001'; $subscription = '00000000-0000-0000-0000-000000000002'
     $vm = @{ id = '/subscriptions/' + $subscription + '/resourceGroups/rg-fixture/providers/Microsoft.Compute/virtualMachines/vm-fixture'; location = 'swedencentral'; tags = @{ 'managed-by' = 'bicep'; workload = 'identity' }; properties = @{ vmId = '00000000-0000-0000-0000-000000000003'; provisioningState = 'Succeeded'; osProfile = @{ computerName = 'fixture' } }; etag = 'fixture-original' }
@@ -314,6 +443,31 @@ function Test-LeafMemberAclCore {
         if ($case -ceq 'CorrectedArchive') { [void]$frame.frozen.Remove('private/avd/profile-root-acl-member-controller-before-authorization.ps1') }
         $rejected = $false; try { Assert-LeafMemberScopeRecoveryDocuments $frame.prior $frame.result $frame.state $frame.roleState $frame.removal $frame.frozen -CorrectedAttempt } catch { $rejected = $true }; if (($case -ceq 'CorrectedValid') -eq $rejected) { throw 'AuthorizationLineageFixtureRejected' }; $checks++
     }
+    foreach ($case in @('SupervisedValid', 'SupervisedCode', 'SupervisedArchive')) {
+        $frame = Copy-LeafProfileValue $recovery
+        $frame.prior.scope = Get-LeafMemberFileRestScope $frame.prior.binding.shareId
+        $frame.prior.authorizationDiagnostic = $true
+        $frame.result.inspection.HttpStatus = 403; $frame.result.inspection.StorageErrorCode = 'AuthorizationPermissionMismatch'
+        $frame.frozen['private/avd/profile-root-acl-member-authorization-preview.json'] = $digest
+        $frame.frozen['private/avd/profile-root-acl-member-authorization-role-removal.json'] = $digest
+        $frame.frozen['private/avd/profile-root-acl-member-controller-before-supervised.ps1'] = $digest
+        if ($case -ceq 'SupervisedCode') { $frame.result.inspection.StorageErrorCode = 'Unknown' }
+        if ($case -ceq 'SupervisedArchive') { [void]$frame.frozen.Remove('private/avd/profile-root-acl-member-controller-before-supervised.ps1') }
+        $rejected = $false; try { Assert-LeafMemberScopeRecoveryDocuments $frame.prior $frame.result $frame.state $frame.roleState $frame.removal $frame.frozen -AuthorizationAttempt } catch { $rejected = $true }; if (($case -ceq 'SupervisedValid') -eq $rejected) { throw 'SupervisedLineageFixtureRejected' }; $checks++
+    }
+    $started = [datetimeoffset]::Parse('2026-01-01T10:00:00Z')
+    $timingPlan = @{ owner = 'nme.profile-root-acl-member'; nonce = 'a' * 32 }
+    $settling = @{ owner = $timingPlan.owner; nonce = $timingPlan.nonce; previewSha256 = $digest; operatorApproved = $true; phase = 'Settling'; auditStartedUtc = $started.ToString('o'); grantConfirmedUtc = $started.AddSeconds(30).ToString('o'); inspectionNotBeforeUtc = $started.AddMinutes(10).AddSeconds(30).ToString('o'); cleanupTargetUtc = $started.AddMinutes(15).ToString('o') }
+    foreach ($case in @(@{ minutes = 1; status = 'Settling' }, @{ minutes = 10.5; status = 'Ready' }, @{ minutes = 15; status = 'CleanupRequired' })) {
+        $window = Get-LeafMemberReadinessWindow $timingPlan $settling $digest $started.AddMinutes($case.minutes)
+        if ($window.Status -cne $case.status -or $window.CleanupTargetUtc -cne $started.AddMinutes(15).ToString('o')) { throw 'SupervisedWindowFixtureRejected' }; $checks++
+    }
+    foreach ($case in @('WrongNonce', 'WrongPreview', 'Pending', 'EarlyGrant', 'ChangedTarget', 'StringApproval')) {
+        $frame = Copy-LeafProfileValue $settling
+        switch ($case) { WrongNonce { $frame.nonce = 'b' * 32 }; WrongPreview { $frame.previewSha256 = 'B' * 64 }; Pending { $frame.phase = 'IdentityEnabled' }; EarlyGrant { $frame.grantConfirmedUtc = $started.AddMinutes(-1).ToString('o') }; ChangedTarget { $frame.cleanupTargetUtc = $started.AddMinutes(19).ToString('o') }; StringApproval { $frame.operatorApproved = 'true' } }
+        $rejected = $false; try { $null = Get-LeafMemberReadinessWindow $timingPlan $frame $digest $started.AddMinutes(11) } catch { $rejected = $true }; if (-not $rejected) { throw 'InvalidSupervisedWindowAccepted' }; $checks++
+    }
+    $checks += Test-LeafMemberSupervisedFlow $base $digest
     $guest = & (Join-Path $root 'nme/Test-ProfileRootAclMember.ps1') -CheckOnly
     if ($guest.Status -cne 'OfflineChecksPassed') { throw 'MemberGuestChecksRequired' }
     $authorizationChecks = if ($AuthorizationDiagnostic) { & (Join-Path $root 'nme/Test-ProfileRootAclAuthorization.ps1') -CheckOnly } else { $null }
@@ -324,6 +478,8 @@ function Test-LeafMemberAclCore {
 $data = $lock = $null
 try {
     if ($AuthorizationDiagnostic -and -not $FileRestScopeRecovery) { throw 'AuthorizationDiagnosticRequiresCorrectedScopeLineage' }
+    if ($SupervisedReadiness -and (-not $FileRestScopeRecovery -or -not $AuthorizationDiagnostic)) { throw 'SupervisedReadinessRequiresClosedDiagnosticLineage' }
+    if (($PSBoundParameters.ContainsKey('Stage') -and (-not $Run -or -not $SupervisedReadiness)) -or ($Run -and $SupervisedReadiness -and -not $PSBoundParameters.ContainsKey('Stage'))) { throw 'ExplicitSupervisedRunStageRequired' }
     if (@($Run, $CheckOnly, $Remove, $Verify | Where-Object { $_ }).Count -gt 1 -or (($OperatorApproved -or $PSBoundParameters.ContainsKey('PreviewSha256')) -and -not $Run)) { throw 'ExclusiveMemberAuditModesRequired' }
     $tokens = $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'avd/Test-ProfileNetwork.ps1'), [ref]$tokens, [ref]$errors)
@@ -351,6 +507,7 @@ try {
     foreach ($path in $permission.inputsAndSourcesSha256.Keys) { Add-LeafMemberAuditFrozenFile $data $path; if ($data.frozen[$path] -cne $permission.inputsAndSourcesSha256[$path]) { throw 'OriginalProvenPermissionSourceChanged' } }
     $priorAttempt = if ($FileRestScopeRecovery) { Assert-LeafMemberScopeRecovery $data } else { $null }
     $correctedAttempt = if ($AuthorizationDiagnostic) { Assert-LeafMemberScopeRecovery $data -CorrectedAttempt } else { $null }
+    $diagnosticAttempt = if ($SupervisedReadiness) { Assert-LeafMemberScopeRecovery $data -AuthorizationAttempt } else { $null }
     $settings = Read-LeafProfileTarget $root; $data.settings = $settings; $data.context = Get-AzContext; Assert-LeafTargetContext $settings $data.context
     if ($permission.owner -cne 'avd.profile-permissions.proven-preview' -or $permission.pilot.originalGroupIdentityIndependentlyVerified -ne $true -or -not (Test-LeafProfileEqual $permission.target @{ tenantId = $settings.TARGET_TENANT_ID; subscriptionId = $settings.TARGET_SUBSCRIPTION_ID })) { throw 'ExactOriginalPilotPermissionScopeRequired' }
     $selectors = @{}
@@ -381,9 +538,11 @@ try {
         if ($roles -isnot [array] -or $roles.Count -ne 1) { throw 'OneExactReadOnlyRoleRequired' }
         if ($priorAttempt -and ($priorAttempt.vm.id -ine $current.id -or $priorAttempt.vm.properties.vmId -ine $current.properties.vmId -or $priorAttempt.binding.shareId -ine $permission.shareId)) { throw 'RecoveryMustUseSameVmAndPhysicalShare' }
         if ($correctedAttempt -and ($correctedAttempt.vm.id -ine $current.id -or $correctedAttempt.vm.properties.vmId -ine $current.properties.vmId -or $correctedAttempt.binding.shareId -ine $permission.shareId -or $correctedAttempt.scope -cne $dataScope)) { throw 'DiagnosticMustRetainCorrectedPhysicalShareAndVm' }
+        if ($diagnosticAttempt -and ($diagnosticAttempt.vm.id -ine $current.id -or $diagnosticAttempt.vm.properties.vmId -ine $current.properties.vmId -or $diagnosticAttempt.binding.shareId -ine $permission.shareId -or $diagnosticAttempt.scope -cne $dataScope)) { throw 'SupervisedAuditMustRetainOriginalShareAndVm' }
         $plan = @{ schemaVersion = 1; owner = 'nme.profile-root-acl-member'; nonce = [guid]::NewGuid().ToString('N'); target = $permission.target; vm = $current; binding = $binding; role = $roles[0]; roleDefinitionId = '/subscriptions/' + $permission.target.subscriptionId + '/providers/Microsoft.Authorization/roleDefinitions/' + $readerRole; scope = $dataScope; assignmentName = [guid]::NewGuid().ToString(); baseline = @(); status = 'Ready'; sources = [ordered]@{}; inputs = [ordered]@{}; guestSourceSha256 = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes((Get-LeafMemberAuditGuestSource))); configurationScope = 'TemporaryIdentityAndShareReaderOnly'; noVmStarts = $true; noNetworkChanges = $true; fileRestScopeRecovery = [bool]$FileRestScopeRecovery }
         $plan.assignmentId = $plan.scope + '/providers/Microsoft.Authorization/roleAssignments/' + $plan.assignmentName
         $plan.authorizationDiagnostic = [bool]$AuthorizationDiagnostic
+        $plan.supervisedReadiness = [bool]$SupervisedReadiness
         $assignmentRows = Invoke-LeafProfileAzRead (Get-LeafMemberRoleArguments List $plan)
         if ($assignmentRows -isnot [array]) { throw 'CompleteMemberShareAssignmentArrayRequired' }
         $plan.baseline = @($assignmentRows | Sort-Object id)
@@ -399,21 +558,29 @@ try {
     if ($data.expected.State) {
         $state = Read-LeafProfileProbeDocument (Join-Path $root $paths.State)
         if ($state.phase -ceq 'Restored') { $vm = Read-LeafMemberAuditVm $plan; Assert-LeafMemberVmPreserved $plan $vm; if (-not (Test-LeafMemberIdentityAbsent $vm)) { throw 'RestoredMemberIdentityChanged' }; $rows = Invoke-LeafProfileAzRead (Get-LeafMemberRoleArguments List $plan); $null = Assert-LeafDiagnosticSet $plan $rows $false; [pscustomobject]@{ Status = 'Verified'; Mode = 'NoChange'; IdentityRestored = $true; RoleBaselineRestored = $true; IdentityWrites = 0; GrantRequests = 0; DeleteRequests = 0; GuestRequests = 0 }; return }
-        if (-not $Remove) { throw 'IncompleteMemberAuditRequiresExplicitReadbackOrRemoval' }
+        if (-not $Remove -and -not ($SupervisedReadiness -and $Run -and $Stage -ceq 'Inspect' -and $state.phase -ceq 'Settling')) { throw 'IncompleteMemberAuditRequiresExplicitReadbackOrRemoval' }
     }
     if ($Verify -or $Remove) { throw 'CompletedOwnedMemberAuditRequired' }
     if (-not $Run) { [pscustomobject]@{ Status = 'PreviewReady'; IdentityOriginallyAbsent = $true; MemberAlreadyRunning = $true; SamePrivateVnetVerified = $true; IdentityWrites = 0; GrantRequests = 0; GuestRequests = 0 }; return }
-    if (-not $OperatorApproved -or $PreviewSha256 -ine $data.expected.Preview -or $data.expected.State -or $data.expected.PreflightIntent -or $data.expected.InspectionIntent) { throw 'ExactUnusedMemberAuditApprovalRequired' }
-    $runtime.Gate = 'MemberConnectivityPreflight'
-    $preflight = Invoke-LeafMemberAuditGuest $plan $data Preflight 'PendingIdentityCreation'
-    Save-LeafMemberAuditEvidence $data Preflight $preflight
-    if ($preflight.Status -cne 'PreflightReady' -or $preflight.ExactMemberDomainVerified -ne $true -or $preflight.PrivateDnsVerified -ne $true -or $preflight.PrivateHttpsVerified -ne $true -or $preflight.FileMetadataRequests -ne 0) { throw 'MemberPrivateHttpsPreflightFailedNoIdentityOrGrant' }
-    $inspection = $null; $inspectionFailed = $false
+    $inspectSettled = $SupervisedReadiness -and $Stage -ceq 'Inspect'
+    if (-not $OperatorApproved -or $PreviewSha256 -ine $data.expected.Preview -or $data.expected.InspectionIntent -or (-not $inspectSettled -and ($data.expected.State -or $data.expected.PreflightIntent))) { throw 'ExactUnusedMemberAuditApprovalRequired' }
+    if ($inspectSettled) {
+        $runtime.Gate = 'SupervisedSettlingGate'
+        $window = Get-LeafMemberReadinessWindow $plan $state $data.expected.Preview
+        if ($window.Status -ceq 'Settling') { [pscustomobject]@{ Status = 'Settling'; InspectionNotBeforeUtc = $window.InspectionNotBeforeUtc; CleanupTargetUtc = $window.CleanupTargetUtc; AutomaticExpiry = $false; IdentityWrites = 0; GrantRequests = 0; GuestRequests = 0 }; return }
+    } else {
+        $runtime.Gate = 'MemberConnectivityPreflight'
+        $preflight = Invoke-LeafMemberAuditGuest $plan $data Preflight 'PendingIdentityCreation'
+        Save-LeafMemberAuditEvidence $data Preflight $preflight
+        if ($preflight.Status -cne 'PreflightReady' -or $preflight.ExactMemberDomainVerified -ne $true -or $preflight.PrivateDnsVerified -ne $true -or $preflight.PrivateHttpsVerified -ne $true -or $preflight.FileMetadataRequests -ne 0) { throw 'MemberPrivateHttpsPreflightFailedNoIdentityOrGrant' }
+    }
+    $inspection = $null; $inspectionFailed = $false; $retainForSettlement = $false
     try {
+        if (-not $inspectSettled) {
         $runtime.Gate = 'CreateTemporaryMemberIdentity'
         $current = Read-LeafMemberAuditVm $plan; Assert-LeafMemberVmPreserved $plan $current
         if (-not (Test-LeafMemberIdentityAbsent $current)) { throw 'ExistingIdentityMustNotBeAdopted' }
-        $state = @{ owner = $plan.owner; nonce = $plan.nonce; previewSha256 = $data.expected.Preview; phase = 'IdentityEnablePending'; principalId = $null; originalIdentityAbsent = $true; operatorApproved = $true }
+        $state = @{ owner = $plan.owner; nonce = $plan.nonce; previewSha256 = $data.expected.Preview; phase = 'IdentityEnablePending'; principalId = $null; originalIdentityAbsent = $true; operatorApproved = $true; auditStartedUtc = [datetimeoffset]::UtcNow.ToString('o') }
         Save-LeafMemberAuditEvidence $data State $state
         $enabled = Set-LeafMemberAuditIdentity $plan $data $current SystemAssigned
         $native = if ($enabled.identity.principalId) { $enabled } else { Read-LeafMemberAuditVm $plan }
@@ -423,11 +590,32 @@ try {
         $rolePlan = New-LeafMemberRolePlan $plan $state.principalId; $io = New-LeafMemberRoleIo $rolePlan $data
         $runtime.Gate = 'CreateTemporaryMemberShareReader'
         $null = Invoke-LeafDiagnosticLifecycle Apply $rolePlan $null $true $PreviewSha256 $data.expected.Preview $io
+        if ($SupervisedReadiness) {
+            $state.grantConfirmedUtc = [datetimeoffset]::UtcNow.ToString('o')
+            $state.inspectionNotBeforeUtc = [datetimeoffset]::Parse($state.grantConfirmedUtc).AddMinutes(10).ToString('o')
+            $state.cleanupTargetUtc = [datetimeoffset]::Parse($state.auditStartedUtc).AddMinutes(15).ToString('o')
+            $state.phase = 'Settling'; Save-LeafMemberAuditEvidence $data State $state
+            $window = Get-LeafMemberReadinessWindow $plan $state $data.expected.Preview
+            if ([datetimeoffset]::Parse($window.InspectionNotBeforeUtc) -ge [datetimeoffset]::Parse($window.CleanupTargetUtc)) { throw 'InsufficientSupervisedInspectionWindow' }
+            $retainForSettlement = $true
+            [pscustomobject]@{ Status = 'Settling'; InspectionNotBeforeUtc = $window.InspectionNotBeforeUtc; CleanupTargetUtc = $window.CleanupTargetUtc; AutomaticExpiry = $false; IdentityWrites = $runtime.IdentityWrites; GrantRequests = $runtime.GrantRequests; GuestRequests = $runtime.GuestRequests }
+            return
+        }
+        } else {
+            $rolePlan = New-LeafMemberRolePlan $plan $state.principalId
+            $model = Read-LeafMemberRoleModel $rolePlan
+            Assert-LeafDiagnosticCurrent $rolePlan $model
+            $null = Assert-LeafDiagnosticSet $rolePlan $model.assignments $true
+            $roleState = Read-LeafProfileProbeDocument (Join-Path $root $paths.RoleState)
+            if ($roleState.phase -cne 'Complete' -or $roleState.nonce -cne $plan.nonce -or $roleState.assignmentId -cne $plan.assignmentId) { throw 'ExactSettledReaderGrantRequired' }
+            $window = Get-LeafMemberReadinessWindow $plan $state $data.expected.Preview
+            if ($window.Status -cne 'Ready') { throw 'SupervisedInspectionWindowClosedCleanupRequired' }
+        }
         $runtime.Gate = 'InspectMemberRootAcl'
-        $inspection = Invoke-LeafMemberAuditGuest $plan $data Inspect $state.principalId
+        $inspection = if ($inspectSettled) { Invoke-LeafMemberAuditGuest $plan $data Inspect $state.principalId -ExpiresUtc $window.CleanupTargetUtc } else { Invoke-LeafMemberAuditGuest $plan $data Inspect $state.principalId }
         if ($inspection.Status -cne 'Inspected' -or $inspection.FileMetadataRequests -ne 2 -or $null -eq $inspection.RootAcl) { $inspectionFailed = $true }
     } catch { $inspectionFailed = $true }
-    finally { $runtime.Gate = 'RemoveOwnedRoleThenIdentity'; Remove-LeafMemberAuditChanges $plan $data }
+    finally { if (-not $retainForSettlement) { $runtime.Gate = 'RemoveOwnedRoleThenIdentity'; Remove-LeafMemberAuditChanges $plan $data } }
     $current = Read-LeafMemberAuditVm $plan; Assert-LeafMemberVmPreserved $plan $current
     if (-not (Test-LeafMemberIdentityAbsent $current)) { throw 'MemberIdentityNotRestored' }
     $rows = Invoke-LeafProfileAzRead (Get-LeafMemberRoleArguments List $plan); $null = Assert-LeafDiagnosticSet $plan $rows $false
