@@ -13,10 +13,10 @@ $runtime = @{ Gate = 'PublicSource'; CredentialReads = 0; Submissions = 0; Remov
 $publicHashes = [ordered]@{}
 
 function Assert-LeafSmbPath {
-    param([string]$Relative)
-    if ($Relative -cnotmatch '^(?:\.env|(?:private|identity|avd|nme)/[A-Za-z0-9._/-]+)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'RepositoryPathRejected' }
-    $path = [IO.Path]::GetFullPath((Join-Path $root $Relative))
-    if (-not $path.StartsWith(($root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'RepositoryPathRejected' }
+    param([string]$Relative, [string]$RepositoryRoot = $root)
+    if ($Relative -cnotmatch '^(?:\.env|private/|(?:private|identity|avd|nme)/[A-Za-z0-9._/-]+)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'RepositoryPathRejected' }
+    $path = [IO.Path]::GetFullPath((Join-Path $RepositoryRoot $Relative))
+    if (-not $path.StartsWith(($RepositoryRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'RepositoryPathRejected' }
     for ($ancestor = $path; $ancestor; $ancestor = [IO.Path]::GetDirectoryName($ancestor)) {
         if ([IO.File]::Exists($ancestor) -or [IO.Directory]::Exists($ancestor)) {
             if ([IO.File]::GetAttributes($ancestor) -band [IO.FileAttributes]::ReparsePoint) { throw 'ReparsePathRejected' }
@@ -389,13 +389,24 @@ function Read-LeafSmbCredential {
     } finally { $encrypted = $line = $match = $null; $reader.Dispose(); $stream.Position = 0 }
 }
 
+function Assert-LeafSmbNativeReceipt {
+    param($Completion, $Plan, $Native, $Intent, [string]$NativeHash, [string]$IntentHash)
+    $owner = 'identity.profile-acl-administrators.pre-role-native-read'
+    if ($Completion.nativePreRoleVerificationSha256 -cne $NativeHash -or $Native.owner -cne $owner -or $Native.planSha256 -cne $Completion.planSha256 -or $Native.intentSha256 -cne $IntentHash -or $Intent.owner -cne $owner -or $Intent.planSha256 -cne $Completion.planSha256 -or $Intent.guestSourceSha256 -cne $Plan.guestSourceSha256 -or $Intent.metadataSha256 -cne $Plan.metadataSha256 -or $Intent.operation -cne 'Verify' -or $Intent.unknownOutcomeMustNotReplay -isnot [bool] -or -not $Intent.unknownOutcomeMustNotReplay) { throw 'ExactRecordedPreRoleNativeReceiptRequired' }
+    if ($Native.result.status -cne 'VerifiedNoChange' -or $Native.result.credentialsRead -isnot [bool] -or $Native.result.credentialsRead) { throw 'ReadOnlyPreRoleNativeResultRequired' }
+    foreach ($value in @($Native.result.directoryWrites, $Native.directoryWrites, $Native.roleAssignments, $Intent.directoryWrites, $Intent.roleAssignments)) { Assert-LeafAclHostInteger $value 0 }
+}
+
 function Read-LeafSmbOriginalEvidence {
     param($Data)
     $completion = Read-LeafSmbDocument $Data 'private/avd/profile-administrator-role-completion.json'
     if ($completion.status -cne 'VerifiedExactShareRoleAndRepeatedNoChange') { throw 'CompletedExactShareRoleRequired' }
     $plan = Read-LeafSmbBoundDocument $Data $completion.planSha256 @('private/avd/profile-administrator-ou-selection-plan.json')
-    $native = Read-LeafSmbDocument $Data 'private/avd/profile-administrator-pre-role-native-result.json'
-    $verification = Read-LeafSmbBoundDocument $Data $completion.nativePreRoleVerificationSha256 @('private/avd/profile-administrator-pre-role-native-verification.json', 'private/avd/profile-administrator-ou-selection-verification.json')
+    $nativePath = 'private/avd/profile-administrator-pre-role-native-result.json'
+    $nativeIntentPath = 'private/avd/profile-administrator-pre-role-native-intent.json'
+    $native = Read-LeafSmbBoundDocument $Data $completion.nativePreRoleVerificationSha256 @($nativePath)
+    $nativeIntent = Read-LeafSmbBoundDocument $Data $native.intentSha256 @($nativeIntentPath)
+    Assert-LeafSmbNativeReceipt $completion $plan $native $nativeIntent $Data.files[$nativePath].sha256 $Data.files[$nativeIntentPath].sha256
     $roleState = Read-LeafSmbBoundDocument $Data $completion.roleStateSha256 @('private/avd/profile-administrator-ou-selection-role-state.json')
     $roleVerification = Read-LeafSmbBoundDocument $Data $completion.roleVerificationSha256 @('private/avd/profile-administrator-ou-selection-role-verification.json')
     $clearance = Read-LeafSmbDocument $Data 'private/avd/profile-administrator-role-metadata-clearance.json'
@@ -417,8 +428,6 @@ function Read-LeafSmbOriginalEvidence {
         if ($entry.hash -cnotmatch '^[A-F0-9]{64}$' -or $Data.files[$entry.path].sha256 -cne $entry.hash) { throw 'CompletedAdministratorSourceChanged' }
     }
     $snapshot = $native.result.snapshot
-    if ($native.result.status -cne 'VerifiedNoChange' -or $native.result.credentialsRead -isnot [bool] -or $native.result.credentialsRead -or $native.result.directoryWrites -ne 0 -or $verification.planSha256 -cne $completion.planSha256 -or -not (Test-LeafProfileEqual $verification.result $native.result)) { throw 'ExactRetainedPreRoleNativeVerificationRequired' }
-    if ($verification.nativeResultSha256 -and $verification.nativeResultSha256 -cne $Data.files['private/avd/profile-administrator-pre-role-native-result.json'].sha256) { throw 'NativeResultEvidenceChanged' }
     foreach ($field in @('administratorEnabled', 'administratorDomainSidMatches', 'administratorHasDomainAdminMembership', 'pilotMembersUnchanged')) { if ($snapshot[$field] -isnot [bool] -or -not $snapshot[$field]) { throw 'VerifiedOriginalAdministratorRequired' } }
     foreach ($field in @('administratorSidSha256', 'administratorGuidSha256')) { if ($snapshot[$field] -cnotmatch '^[A-F0-9]{64}$' -or $snapshot[$field] -cne $plan.nativePreview.snapshot[$field]) { throw 'OriginalAdministratorIdentityChanged' } }
     $group = $snapshot.ownedGroup
@@ -572,16 +581,34 @@ function Invoke-LeafSmbHttp {
     }
 }
 
+function Assert-LeafSmbDomainSelectorProof {
+    param($Proof, $Intent, $Plan, $Selectors, [string]$PlanHash, [string]$InputHash, [string]$IntentHash)
+    $owner = 'identity.profile-smb-root-acl.domain-binding-read'
+    $original = (ConvertFrom-LeafAclHostJson ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Plan.metadataBase64)))).original
+    if ($Proof.schemaVersion -ne 1 -or $Proof.owner -cne $owner -or $Intent.owner -cne $owner -or $Proof.planSha256 -cne $PlanHash -or $Intent.planSha256 -cne $PlanHash -or $Proof.privateInputsSha256 -cne $InputHash -or $Proof.intentSha256 -cne $IntentHash -or $Intent.sourceSha256 -cnotmatch '^[A-F0-9]{64}$' -or $Intent.nonce -cne $Proof.metadata.nonce -or $Proof.result.nonce -cne $Proof.metadata.nonce -or $Proof.result.status -cne 'Verified') { throw 'ExactNativeDomainSelectorProofRequired' }
+    $expected = @{ computerSha256 = $original.computerSha256; domainSha256 = $original.domainSha256; domainSidSha256 = $original.domainSidSha256; privateNetbiosSha256 = Get-LeafAclAdminHash $Selectors.TARGET_AD_NETBIOS_NAME; storageNetbiosSha256 = Get-LeafAclAdminHash $Plan.nativeAdProperties.netBiosDomainName }
+    foreach ($field in $expected.Keys) { if ($Proof.metadata[$field] -cne $expected[$field]) { throw 'NativeDomainSelectorIdentityChanged' } }
+    foreach ($field in @('domainAndSidVerified', 'privateNetbiosMatchesNative')) { if ($Proof.result[$field] -isnot [bool] -or -not $Proof.result[$field]) { throw 'NativeDomainLogonSelectorNotVerified' } }
+    foreach ($value in @($Proof.result.storageNetbiosMatchesNative, $Proof.result.credentialsRead, $Proof.storageConfigurationChanged)) { if ($value -isnot [bool] -or $value) { throw 'ExactUnchangedStorageSelectorDifferenceRequired' } }
+    foreach ($value in @($Proof.result.directoryWrites, $Proof.credentialReads, $Proof.submissions, $Intent.directoryWrites)) { Assert-LeafAclHostInteger $value 0 }
+}
+
 function New-LeafSmbPreview {
     param($Data, $Selectors, $Retained)
     $original = $Data.original; $plan = $original.plan
-    if ($plan.target.tenantId -ine $Selectors.TARGET_TENANT_ID -or $plan.target.subscriptionId -ine $Selectors.TARGET_SUBSCRIPTION_ID -or $plan.nativeAdProperties.domainName -ine $Selectors.TARGET_AD_DOMAIN_NAME -or $plan.nativeAdProperties.netBiosDomainName -ine $Selectors.TARGET_AD_NETBIOS_NAME) { throw 'OriginalPrivateTargetAndDomainRequired' }
+    if ($plan.target.tenantId -ine $Selectors.TARGET_TENANT_ID -or $plan.target.subscriptionId -ine $Selectors.TARGET_SUBSCRIPTION_ID -or $plan.nativeAdProperties.domainName -ine $Selectors.TARGET_AD_DOMAIN_NAME) { throw 'OriginalPrivateTargetAndDomainRequired' }
+    if ($plan.nativeAdProperties.netBiosDomainName -ine $Selectors.TARGET_AD_NETBIOS_NAME) {
+        $proof = Read-LeafSmbDocument $Data 'private/avd/profile-smb-acl-domain-binding-result.json'
+        $intentPath = 'private/avd/profile-smb-acl-domain-binding-intent.json'
+        $intent = Read-LeafSmbBoundDocument $Data $proof.intentSha256 @($intentPath)
+        Assert-LeafSmbDomainSelectorProof $proof $intent $plan $Selectors $Data.files['private/avd/profile-administrator-ou-selection-plan.json'].sha256 $Data.files['.env'].sha256 $Data.files[$intentPath].sha256
+    }
     $frameText = [Text.UTF8Encoding]::new($false, $true).GetString([Convert]::FromBase64String($plan.metadataBase64))
     $frame = ConvertFrom-LeafAclHostJson $frameText -Limit 12288
     if ($frame.administratorSam -cne $Selectors.TARGET_VM_ADMIN_USERNAME -or (Get-LeafAclAdminHash $Selectors.TARGET_AD_DOMAIN_NAME) -cne $original.member.binding.domainSha256) { throw 'OriginalAdministratorSelectorRequired' }
     $inputs = [ordered]@{}; $sources = [ordered]@{}
     foreach ($relative in $Data.files.Keys) {
-        if ($relative -clike 'private/avd/profile-smb-acl-*') { continue }
+        if ($relative -clike 'private/avd/profile-smb-acl-*' -and $relative -cnotin @('private/avd/profile-smb-acl-domain-binding-result.json', 'private/avd/profile-smb-acl-domain-binding-intent.json')) { continue }
         if ($relative -ceq '.env' -or $relative.StartsWith('private/', [StringComparison]::Ordinal)) { $inputs[$relative] = $Data.files[$relative].sha256 }
         else { $sources[$relative] = $Data.files[$relative].sha256 }
     }
@@ -1036,6 +1063,34 @@ function Test-LeafSmbTransportAst {
 function Test-LeafSmbCore {
     param($Compiled, $Sources)
     $checks = 0
+    $domainOriginal = @{ computerSha256 = 'A' * 64; domainSha256 = 'B' * 64; domainSidSha256 = 'C' * 64 }
+    $domainPlan = @{ metadataBase64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @{ original = $domainOriginal } -Compress))); nativeAdProperties = @{ netBiosDomainName = 'stored-fixture' } }
+    $domainSelectors = @{ TARGET_AD_NETBIOS_NAME = 'NATIVEFIXTURE' }
+    $domainIntent = @{ owner = 'identity.profile-smb-root-acl.domain-binding-read'; planSha256 = 'D' * 64; sourceSha256 = 'E' * 64; nonce = 'a' * 32; directoryWrites = 0 }
+    $domainProof = @{ schemaVersion = 1; owner = $domainIntent.owner; planSha256 = 'D' * 64; privateInputsSha256 = 'F' * 64; intentSha256 = '1' * 64; metadata = @{ computerSha256 = 'A' * 64; domainSha256 = 'B' * 64; domainSidSha256 = 'C' * 64; privateNetbiosSha256 = Get-LeafAclAdminHash 'NATIVEFIXTURE'; storageNetbiosSha256 = Get-LeafAclAdminHash 'stored-fixture'; nonce = 'a' * 32 }; result = @{ nonce = 'a' * 32; status = 'Verified'; domainAndSidVerified = $true; privateNetbiosMatchesNative = $true; storageNetbiosMatchesNative = $false; directoryWrites = 0; credentialsRead = $false }; storageConfigurationChanged = $false; credentialReads = 0; submissions = 0 }
+    Assert-LeafSmbDomainSelectorProof $domainProof $domainIntent $domainPlan $domainSelectors ('D' * 64) ('F' * 64) ('1' * 64); $checks++
+    foreach ($case in @('PrivateSelector', 'NativeDomain', 'ProofInput', 'ProofNonce', 'StorageChange', 'Writes')) {
+        $changed = Copy-LeafProfileValue $domainProof
+        switch ($case) { PrivateSelector { $changed.result.privateNetbiosMatchesNative = $false }; NativeDomain { $changed.metadata.domainSidSha256 = '9' * 64 }; ProofInput { $changed.privateInputsSha256 = '9' * 64 }; ProofNonce { $changed.result.nonce = 'b' * 32 }; StorageChange { $changed.storageConfigurationChanged = $true }; Writes { $changed.result.directoryWrites = 1 } }
+        $rejected = $false; try { Assert-LeafSmbDomainSelectorProof $changed $domainIntent $domainPlan $domainSelectors ('D' * 64) ('F' * 64) ('1' * 64) } catch { $rejected = $true }; if (-not $rejected) { throw 'FixtureUnverifiedDomainSelectorAccepted' }; $checks++
+    }
+    $fixturePlan = @{ guestSourceSha256 = 'C' * 64; metadataSha256 = 'B' * 64 }
+    $fixtureCompletion = @{ planSha256 = 'A' * 64; nativePreRoleVerificationSha256 = 'E' * 64 }
+    $fixtureIntent = @{ owner = 'identity.profile-acl-administrators.pre-role-native-read'; planSha256 = 'A' * 64; guestSourceSha256 = 'C' * 64; metadataSha256 = 'B' * 64; operation = 'Verify'; unknownOutcomeMustNotReplay = $true; directoryWrites = 0; roleAssignments = 0 }
+    $fixtureNative = @{ owner = $fixtureIntent.owner; planSha256 = 'A' * 64; intentSha256 = 'D' * 64; directoryWrites = 0; roleAssignments = 0; result = @{ status = 'VerifiedNoChange'; directoryWrites = 0; credentialsRead = $false } }
+    Assert-LeafSmbNativeReceipt $fixtureCompletion $fixturePlan $fixtureNative $fixtureIntent ('E' * 64) ('D' * 64); $checks++
+    foreach ($case in @('ResultHash', 'IntentHash', 'Source', 'Metadata', 'Operation', 'Writes', 'Credentials')) {
+        $intent = Copy-LeafProfileValue $fixtureIntent; $native = Copy-LeafProfileValue $fixtureNative; $actualHash = 'E' * 64
+        switch ($case) { ResultHash { $actualHash = 'F' * 64 }; IntentHash { $native.intentSha256 = 'F' * 64 }; Source { $intent.guestSourceSha256 = 'F' * 64 }; Metadata { $intent.metadataSha256 = 'F' * 64 }; Operation { $intent.operation = 'Apply' }; Writes { $native.roleAssignments = 1 }; Credentials { $native.result.credentialsRead = $true } }
+        $rejected = $false; try { Assert-LeafSmbNativeReceipt $fixtureCompletion $fixturePlan $native $intent $actualHash ('D' * 64) } catch { $rejected = $true }; if (-not $rejected) { throw 'FixtureWrongNativeReceiptAccepted' }; $checks++
+    }
+    $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('leafit-smb-path-' + [guid]::NewGuid().ToString('N'))
+    $privateRoot = Assert-LeafSmbPath 'private/' $fixtureRoot
+    if ($privateRoot.TrimEnd('\', '/') -cne [IO.Path]::GetFullPath((Join-Path $fixtureRoot 'private'))) { throw 'FixturePrivateRootRejected' }; $checks++
+    foreach ($relative in @('private/../outside.json', 'private//outside.json', '../outside.json')) {
+        $rejected = $false; try { $null = Assert-LeafSmbPath $relative $fixtureRoot } catch { $rejected = $true }
+        if (-not $rejected) { throw 'FixturePrivateTraversalAccepted' }; $checks++
+    }
     $template = ConvertFrom-LeafAclHostJson $Compiled.text
     Assert-LeafSmbTemplate $template; $checks++
     foreach ($case in @('PlainPassword', 'GuestPassword', 'BlobUri', 'NewVm', 'OutputSecret')) {
