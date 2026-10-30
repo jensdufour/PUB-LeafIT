@@ -4,7 +4,8 @@ param(
     [ValidateSet('Preview', 'Probe', 'Inspect', 'Readback', 'CheckOnly')][string]$Mode = 'Preview',
     [switch]$OperatorApproved,
     [string]$PreviewSha256,
-    [switch]$SecondaryLogonRecovery
+    [switch]$SecondaryLogonRecovery,
+    [switch]$FreshReadRetry
 )
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
@@ -267,7 +268,7 @@ finally { if ($identity) { $identity.Dispose() }; $identity = $metadata = $Metad
 function Get-LeafSmbEvidencePath {
     param([string]$Name, [switch]$Original)
     if ($Name -cnotin @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) { throw 'OwnedEvidenceNameRequired' }
-    return 'private/avd/profile-smb-acl-' + $(if ($SecondaryLogonRecovery -and -not $Original) { 'seclogon-' }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
+    return 'private/avd/profile-smb-acl-' + $(if (-not $Original) { if ($FreshReadRetry) { 'read-retry-' } elseif ($SecondaryLogonRecovery) { 'seclogon-' } }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
 }
 
 function Assert-LeafSmbPrivatePaths {
@@ -616,6 +617,7 @@ function New-LeafSmbMetadata {
 
 function Assert-LeafSmbSecondaryLogonRecovery {
     param($Data, $Selectors, $Evidence, $FrozenHashes, [bool]$OldInspectExists)
+    $servicePaths = @{}; foreach ($name in @('preview', 'start-intent', 'start-result')) { $servicePaths[$name] = Get-LeafSmbServiceEvidencePath $name ([bool]$FreshReadRetry) }
     if ($OldInspectExists) { throw 'OriginalInspectionMustNeverHaveStarted' }
     $old = $Evidence.preview; $probe = $old.attempts.Probe
     Assert-LeafAclHostKeys $old @('schemaVersion', 'owner', 'scope', 'target', 'vm', 'memberBinding', 'selectors', 'operatorSha256', 'inputs', 'sources', 'templateSha256', 'attempts', 'credentialSelector', 'rootAclRequestLimit', 'aclWrites', 'configurationWrites')
@@ -643,7 +645,7 @@ function Assert-LeafSmbSecondaryLogonRecovery {
         if (-not (Test-LeafProfileEqual $metadata (New-LeafSmbMetadata $Data.original $attempt.nonce))) { throw 'OriginalRecoveryMetadataChanged' }
     }
     if ($probe.nonce -ceq $old.attempts.Inspect.nonce) { throw 'SeparateOriginalAttemptsRequired' }
-    foreach ($relative in @('private/avd/profile-smb-acl-preview.json', 'private/avd/profile-smb-acl-probe-intent.json', 'private/avd/profile-smb-acl-probe-result.json', 'private/avd/profile-smb-acl-probe-removal-intent.json', 'private/avd/profile-smb-acl-probe-removal.json', 'identity/Set-ProfileSmbLogonService.ps1', 'private/avd/profile-smb-acl-secondary-service-preview.json', 'private/avd/profile-smb-acl-secondary-service-start-intent.json', 'private/avd/profile-smb-acl-secondary-service-start-result.json')) { if ($FrozenHashes[$relative] -cnotmatch '^[A-F0-9]{64}$') { throw 'ExactFrozenRecoveryArtifactRequired' } }
+    foreach ($relative in @('private/avd/profile-smb-acl-preview.json', 'private/avd/profile-smb-acl-probe-intent.json', 'private/avd/profile-smb-acl-probe-result.json', 'private/avd/profile-smb-acl-probe-removal-intent.json', 'private/avd/profile-smb-acl-probe-removal.json', 'identity/Set-ProfileSmbLogonService.ps1') + @($servicePaths.Values)) { if ($FrozenHashes[$relative] -cnotmatch '^[A-F0-9]{64}$') { throw 'ExactFrozenRecoveryArtifactRequired' } }
     $oldContext = @{ preview = $old; previewHash = $FrozenHashes['private/avd/profile-smb-acl-preview.json']; hashes = $FrozenHashes; io = @{ Hash = { param($State, $Name); $State.hashes[(Get-LeafSmbEvidencePath $Name -Original)] } } }
     Assert-LeafSmbRetained $oldContext $probe $Evidence.probeIntent $Evidence.probeResult $Evidence.probeRemoval
     $terminal = $Evidence.probeResult.terminal; $guest = $terminal.Guest
@@ -655,13 +657,13 @@ function Assert-LeafSmbSecondaryLogonRecovery {
     $service = $Evidence.service
     Assert-LeafAclHostKeys $service @('schemaVersion', 'owner', 'operation', 'originalPreviewSha256', 'sourceSha256', 'guestSourceSha256', 'nonce', 'targetSha256', 'previewSha256', 'vmInstanceId', 'metadataSha256', 'intentSha256', 'result', 'originalServiceState', 'originalStartupMode', 'startupModeChanged', 'restoreRequired')
     Assert-LeafAclHostInteger $service.schemaVersion 1
-    if ($service.owner -cne 'identity.profile-smb-root-acl.secondary-service' -or $service.operation -cne 'Start' -or $service.originalPreviewSha256 -cne $oldContext.previewHash -or $service.sourceSha256 -cne $FrozenHashes['identity/Set-ProfileSmbLogonService.ps1'] -or $service.vmInstanceId -cne $old.vm.vmInstanceId -or $service.metadataSha256 -cne (Get-LeafSmbTextHash $probe.metadataBase64) -or $service.intentSha256 -cne $FrozenHashes['private/avd/profile-smb-acl-secondary-service-start-intent.json'] -or $service.originalServiceState -cne 'Stopped' -or $service.originalStartupMode -cne 'Manual' -or $service.startupModeChanged -isnot [bool] -or $service.startupModeChanged -or $service.restoreRequired -isnot [bool] -or -not $service.restoreRequired) { throw 'ExactNormalSecondaryLogonStartReceiptRequired' }
+    if ($service.owner -cne 'identity.profile-smb-root-acl.secondary-service' -or $service.operation -cne 'Start' -or $service.originalPreviewSha256 -cne $oldContext.previewHash -or $service.sourceSha256 -cne $FrozenHashes['identity/Set-ProfileSmbLogonService.ps1'] -or $service.vmInstanceId -cne $old.vm.vmInstanceId -or $service.metadataSha256 -cne (Get-LeafSmbTextHash $probe.metadataBase64) -or $service.intentSha256 -cne $FrozenHashes[$servicePaths['start-intent']] -or $service.originalServiceState -cne 'Stopped' -or $service.originalStartupMode -cne 'Manual' -or $service.startupModeChanged -isnot [bool] -or $service.startupModeChanged -or $service.restoreRequired -isnot [bool] -or -not $service.restoreRequired) { throw 'ExactNormalSecondaryLogonStartReceiptRequired' }
     $servicePreview = $Evidence.servicePreview
     Assert-LeafAclHostKeys $servicePreview @('binding', 'sources', 'inputs')
     $bindingKeys = @('schemaVersion', 'owner', 'originalPreviewSha256', 'sourceSha256', 'guestSourceSha256', 'metadataSha256', 'vmInstanceId', 'nonce', 'targetSha256', 'originalServiceState', 'originalStartupMode', 'startupModeChanged')
     Assert-LeafAclHostKeys $servicePreview.binding $bindingKeys
     $receiptBinding = [ordered]@{}; foreach ($field in $bindingKeys) { $receiptBinding[$field] = $service[$field] }
-    if (-not (Test-LeafProfileEqual $servicePreview.binding $receiptBinding) -or $service.previewSha256 -cne $FrozenHashes['private/avd/profile-smb-acl-secondary-service-preview.json'] -or $service.nonce -cne $probe.nonce -or $service.guestSourceSha256 -cnotmatch '^[A-F0-9]{64}$' -or $service.targetSha256 -cne (Get-LeafProfileJsonHash ([ordered]@{ target = $old.target; vm = $old.vm })) -or $servicePreview.sources -isnot [Collections.IDictionary] -or $servicePreview.sources['identity/Set-ProfileSmbLogonService.ps1'] -cne $service.sourceSha256) { throw 'ExactSecondaryServicePreviewProvenanceRequired' }
+    if (-not (Test-LeafProfileEqual $servicePreview.binding $receiptBinding) -or $service.previewSha256 -cne $FrozenHashes[$servicePaths.preview] -or $service.nonce -cne $probe.nonce -or $service.guestSourceSha256 -cnotmatch '^[A-F0-9]{64}$' -or $service.targetSha256 -cne (Get-LeafProfileJsonHash ([ordered]@{ target = $old.target; vm = $old.vm })) -or $servicePreview.sources -isnot [Collections.IDictionary] -or $servicePreview.sources['identity/Set-ProfileSmbLogonService.ps1'] -cne $service.sourceSha256) { throw 'ExactSecondaryServicePreviewProvenanceRequired' }
     Assert-LeafAclHostKeys $service.result @('status', 'nonce', 'exactMemberDomainVerified', 'systemVerified', 'serviceState', 'startupMode', 'serviceProcessSha256', 'configurationWrites', 'credentialsRead')
     if ($service.result.status -cne 'Started' -or $service.result.nonce -cne $probe.nonce -or $service.result.serviceState -cne 'Running' -or $service.result.startupMode -cne 'Manual' -or $service.result.serviceProcessSha256 -cnotmatch '^[A-F0-9]{64}$') { throw 'VerifiedRunningManualSecondaryLogonRequired' }
     foreach ($field in @('exactMemberDomainVerified', 'systemVerified')) { if ($service.result[$field] -isnot [bool] -or -not $service.result[$field]) { throw 'ExactSecondaryServiceMemberRequired' } }
@@ -672,20 +674,31 @@ function Assert-LeafSmbSecondaryLogonRecovery {
 function Read-LeafSmbSecondaryLogonRecovery {
     param($Data, $Selectors)
     $evidence = [ordered]@{}
+    $servicePaths = @{}; foreach ($name in @('preview', 'start-intent', 'start-result')) { $servicePaths[$name] = Get-LeafSmbServiceEvidencePath $name ([bool]$FreshReadRetry) }
     foreach ($entry in @(
         @{ key = 'preview'; path = 'private/avd/profile-smb-acl-preview.json' },
         @{ key = 'probeIntent'; path = 'private/avd/profile-smb-acl-probe-intent.json' },
         @{ key = 'probeResult'; path = 'private/avd/profile-smb-acl-probe-result.json' },
         @{ key = 'probeRemovalIntent'; path = 'private/avd/profile-smb-acl-probe-removal-intent.json' },
         @{ key = 'probeRemoval'; path = 'private/avd/profile-smb-acl-probe-removal.json' },
-        @{ key = 'servicePreview'; path = 'private/avd/profile-smb-acl-secondary-service-preview.json' },
-        @{ key = 'service'; path = 'private/avd/profile-smb-acl-secondary-service-start-result.json' }
+        @{ key = 'servicePreview'; path = $servicePaths.preview },
+        @{ key = 'service'; path = $servicePaths['start-result'] }
     )) { $evidence[$entry.key] = Read-LeafSmbDocument $Data $entry.path }
     foreach ($field in @('sources', 'inputs')) {
         if ($evidence.preview[$field] -isnot [Collections.IDictionary]) { throw 'OriginalRecoveryBindingsRequired' }
         foreach ($relative in $evidence.preview[$field].Keys) { Add-LeafSmbFrozen $Data $relative }
     }
-    foreach ($relative in @('private/avd/profile-smb-acl-host-before-seclogon.ps1', 'identity/Set-ProfileSmbLogonService.ps1', 'private/avd/profile-smb-acl-secondary-service-start-intent.json')) { Add-LeafSmbFrozen $Data $relative }
+    foreach ($relative in @('private/avd/profile-smb-acl-host-before-seclogon.ps1', 'identity/Set-ProfileSmbLogonService.ps1', $servicePaths['start-intent'])) { Add-LeafSmbFrozen $Data $relative }
+    if ($FreshReadRetry) {
+        $documents = @{}; $retryHashes = @{}
+        $inputs = Get-LeafSmbReadRetryInputs
+        foreach ($alias in $inputs.Keys) { $documents[$alias] = Read-LeafSmbDocument $Data $inputs[$alias]; $retryHashes[$alias] = $Data.files[$inputs[$alias]].sha256 }
+        $archives = Get-LeafSmbReadRetryInputs -Archives
+        foreach ($alias in $archives.Keys) { Add-LeafSmbFrozen $Data $archives[$alias]; $retryHashes[$alias] = $Data.files[$archives[$alias]].sha256 }
+        Assert-LeafSmbReadRetryClosed $evidence.preview $documents $retryHashes
+        $Data.readRetry = @{ previousPreviewSha256 = $retryHashes.RetryPreview; previousInspectionResultSha256 = $retryHashes.RetryResult; approvalSha256 = $retryHashes.RetryApproval }
+        $Data.retryPreviousPreview = $documents.RetryPreview
+    }
     $hashes = [ordered]@{}; foreach ($relative in $Data.files.Keys) { $hashes[$relative] = $Data.files[$relative].sha256 }
     $oldInspectExists = $false
     foreach ($name in @('intent', 'result', 'removal-intent', 'removal')) {
@@ -694,7 +707,7 @@ function Read-LeafSmbSecondaryLogonRecovery {
     }
     Assert-LeafSmbSecondaryLogonRecovery $Data $Selectors $evidence $hashes $oldInspectExists
     $Data.secondaryLogonOriginal = $evidence.preview
-    $Data.secondaryLogonRecovery = @{ originalPreviewSha256 = $hashes['private/avd/profile-smb-acl-preview.json']; serviceStartResultSha256 = $hashes['private/avd/profile-smb-acl-secondary-service-start-result.json'] }
+    $Data.secondaryLogonRecovery = @{ originalPreviewSha256 = $hashes['private/avd/profile-smb-acl-preview.json']; serviceStartResultSha256 = $hashes[$servicePaths['start-result']] }
 }
 
 function New-LeafSmbPreview {
@@ -749,6 +762,11 @@ function New-LeafSmbPreview {
         if (-not $Data.secondaryLogonRecovery -or -not $Data.secondaryLogonOriginal) { throw 'SecondaryLogonRecoveryGuardRequired' }
         foreach ($kind in @('Probe', 'Inspect')) { if ($attempts[$kind].nonce -cin @($Data.secondaryLogonOriginal.attempts.Probe.nonce, $Data.secondaryLogonOriginal.attempts.Inspect.nonce)) { throw 'FreshSecondaryLogonRecoveryAttemptsRequired' } }
         $preview.secondaryLogonRecovery = $Data.secondaryLogonRecovery
+    }
+    if ($FreshReadRetry) {
+        if (-not $Data.readRetry -or -not $Data.retryPreviousPreview) { throw 'ClosedApprovedReadRetryRequired' }
+        foreach ($kind in @('Probe', 'Inspect')) { if ($attempts[$kind].nonce -cin @($Data.retryPreviousPreview.attempts.Probe.nonce, $Data.retryPreviousPreview.attempts.Inspect.nonce)) { throw 'FreshReadRetryNoncesRequired' } }
+        $preview.readRetry = $Data.readRetry
     }
     return $preview
 }
@@ -1189,7 +1207,14 @@ function Test-LeafSmbTransportAst {
 
 function Test-LeafSmbCore {
     param($Compiled, $Sources)
-    $checks = 0
+    $FreshReadRetry = $false
+    $checks = Test-LeafSmbReadRetryClosed
+    & {
+        $FreshReadRetry = $true
+        foreach ($name in @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) {
+            if ((Get-LeafSmbEvidencePath $name) -cne ('private/avd/profile-smb-acl-read-retry-' + $name + $(if ($name -ceq 'lock') { '.lock' } else { '.json' })) -or (Get-LeafSmbEvidencePath $name -Original) -cne ('private/avd/profile-smb-acl-' + $name + $(if ($name -ceq 'lock') { '.lock' } else { '.json' }))) { throw 'FixtureFreshReadNamespaceEscaped' }
+        }
+    }; $checks++
     foreach ($enabled in @($false, $true)) {
         & {
             param($SecondaryLogonRecovery)
@@ -1283,6 +1308,15 @@ function Test-LeafSmbCore {
     foreach ($name in @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal')) { $recoveryState.files[('private/avd/profile-smb-acl-seclogon-' + $name + '.json')] = @{ sha256 = '9' * 64 } }
     $retained = & { $SecondaryLogonRecovery = $true; if (-not $SecondaryLogonRecovery) { throw 'FixtureRecoveryModeRequired' }; New-LeafSmbPreview $recoveryState $recoverySelectors $fresh }
     if (-not (Test-LeafProfileEqual $fresh $retained)) { throw 'FixtureRecoveryOwnEvidenceChangedSealedPreview' }; $checks++
+    $recoveryState.readRetry = @{ previousPreviewSha256 = '6' * 64; previousInspectionResultSha256 = '7' * 64; approvalSha256 = '8' * 64 }
+    $recoveryState.retryPreviousPreview = $fresh
+    $retryPreview = & { $SecondaryLogonRecovery = $FreshReadRetry = $true; New-LeafSmbPreview $recoveryState $recoverySelectors $null }
+    if (-not (Test-LeafProfileEqual $retryPreview.readRetry $recoveryState.readRetry) -or $retryPreview.attempts.Inspect.nonce -cin @($fresh.attempts.Probe.nonce, $fresh.attempts.Inspect.nonce)) { throw 'FixtureFreshReadBindingsOrNoncesRejected' }; $checks++
+    $retryRetained = & { $SecondaryLogonRecovery = $FreshReadRetry = $true; New-LeafSmbPreview $recoveryState $recoverySelectors $retryPreview }
+    if (-not (Test-LeafProfileEqual $retryPreview $retryRetained)) { throw 'FixtureFreshReadPreviewNotStable' }; $checks++
+    $reused = Copy-LeafProfileValue $retryPreview; $reused.attempts.Inspect.nonce = $fresh.attempts.Inspect.nonce
+    $rejected = $false; try { $null = & { $SecondaryLogonRecovery = $FreshReadRetry = $true; New-LeafSmbPreview $recoveryState $recoverySelectors $reused } } catch { $rejected = $true }
+    if (-not $rejected) { throw 'FixtureConsumedInspectionNonceReused' }; $checks++
     foreach ($serviceRunning in @($false, $true)) {
         $freshState = New-LeafSmbSyntheticState $Compiled $Sources
         $freshState.preview = Copy-LeafProfileValue $fresh
@@ -1409,12 +1443,14 @@ function Test-LeafSmbCore {
 }
 
 try {
+    if ($FreshReadRetry -and -not $SecondaryLogonRecovery) { throw 'FreshReadRequiresSecondaryLogonRecovery' }
     foreach ($library in @(
         @{ path = 'avd/Deploy-ProfileStorage.ps1'; names = @('Get-LeafProfileHash', 'Get-LeafProfileFileHash', 'Get-LeafProfileJsonHash', 'Copy-LeafProfileValue', 'Test-LeafProfileEqual', 'Invoke-LeafProfileProcess', 'Invoke-LeafProfileAzRead') },
         @{ path = 'identity/Deploy-ProfileAclAdministrators.ps1'; names = @('Assert-LeafAclHostKeys', 'Assert-LeafAclHostInteger', 'ConvertFrom-LeafAclHostJson', 'Assert-LeafAclHostAssignments', 'Assert-LeafAclHostRoleReadback', 'Get-LeafAclHostVmRoute') },
         @{ path = 'identity/dc/Configure-ProfileAclAdministrators.ps1'; names = @('Get-LeafAclAdminHash', 'Assert-LeafAclAdminGuid') },
         @{ path = 'nme/Test-ProfileRootAcl.ps1'; names = @('Get-LeafProfileRootAclWorkerSource') },
-        @{ path = 'identity/Inspect-ProfileRootAclSmb.ps1'; names = @('Get-LeafSmbRootAclSource') }
+        @{ path = 'identity/Inspect-ProfileRootAclSmb.ps1'; names = @('Get-LeafSmbRootAclSource') },
+        @{ path = 'identity/Set-ProfileSmbLogonService.ps1'; names = @('Get-LeafSmbServiceEvidencePath', 'Get-LeafSmbReadRetryInputs', 'Assert-LeafSmbServiceFields', 'Assert-LeafSmbReadRetryClosed', 'Test-LeafSmbReadRetryClosed') }
     )) { . ([scriptblock]::Create(((Get-LeafSmbFunctions $library.path $library.names) -join "`n"))) }
     $data = @{ files = [ordered]@{}; client = $null }
     foreach ($relative in @($publicHashes.Keys) + @('identity/Read-ProfileRootAclSmb.ps1', 'identity/profile-root-acl-smb.bicep')) {
@@ -1475,6 +1511,10 @@ try {
     if ($outcome.Kind -ceq 'Inspect') {
         $retained = & $data.io.Read $data result
         if ($retained -and $retained.terminal.Accepted) { $output.RootAcl = $retained.terminal.Guest.RootAcl }
+        elseif ($retained -and $retained.terminal.Guest -and $retained.terminal.Guest.Status -ceq 'Stopped') {
+            $output.FailureReason = $retained.terminal.Guest.Reason; $output.RootAclRequests = $retained.terminal.Guest.RootAclRequests
+            foreach ($flag in @('ExactMemberDomainVerified', 'ExactAdministratorVerified', 'AdminGroupInTokenVerified', 'PrivateDnsVerified', 'PrivateSmbVerified')) { $output[$flag] = $retained.terminal.Guest[$flag] }
+        }
     } elseif ($outcome.Kind -ceq 'Probe') {
         $retained = & $data.io.Read $data 'probe-result'
         $output.SecondaryLogonRunning = if ($retained -and $retained.terminal.Guest) { $retained.terminal.Guest.SecondaryLogonRunning } else { $null }

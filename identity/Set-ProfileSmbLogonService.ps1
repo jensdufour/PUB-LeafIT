@@ -4,7 +4,8 @@ param(
     [ValidateSet('Preview', 'Start', 'Restore', 'Verify', 'CheckOnly')][string]$Mode = 'Preview',
     [switch]$OperatorApproved,
     [string]$PreviewSha256,
-    [switch]$CheckOnly
+    [switch]$CheckOnly,
+    [switch]$FreshReadRetry
 )
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
@@ -105,9 +106,100 @@ function Invoke-LeafSmbServiceGuest {
     return $result
 }
 
+function Get-LeafSmbServiceEvidencePath {
+    param([string]$Name, [bool]$Retry = $false)
+    if ($Name -cnotin @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result', 'lock')) { throw 'OwnedServiceEvidenceNameRequired' }
+    $prefix = 'private/avd/profile-smb-acl-' + $(if ($Retry) { 'read-retry-service' } else { 'secondary-service' })
+    return $prefix + $(if ($Name -ceq 'lock') { '.lock' } else { '-' + $Name + '.json' })
+}
+
+function Get-LeafSmbReadRetryInputs {
+    param([switch]$Archives)
+    if ($Archives) {
+        return [ordered]@{
+            RetryReaderArchive = 'private/avd/profile-smb-acl-reader-before-approved-retry.ps1'
+            RetryServiceArchive = 'private/avd/profile-smb-acl-service-before-approved-retry.ps1'
+            RetryAttemptArchive = 'private/avd/profile-smb-acl-reader-with-service-receipt.ps1'
+        }
+    }
+    return [ordered]@{
+        RetryApproval = 'private/avd/profile-smb-acl-read-retry-approval.json'
+        RetryCloseout = 'private/avd/profile-smb-acl-seclogon-closeout.json'
+        RetryPreview = 'private/avd/profile-smb-acl-seclogon-preview.json'
+        RetryProbeIntent = 'private/avd/profile-smb-acl-seclogon-probe-intent.json'
+        RetryProbeResult = 'private/avd/profile-smb-acl-seclogon-probe-result.json'
+        RetryProbeRemoval = 'private/avd/profile-smb-acl-seclogon-probe-removal.json'
+        RetryIntent = 'private/avd/profile-smb-acl-seclogon-intent.json'
+        RetryResult = 'private/avd/profile-smb-acl-seclogon-result.json'
+        RetryRemoval = 'private/avd/profile-smb-acl-seclogon-removal.json'
+        RetryServicePreview = 'private/avd/profile-smb-acl-secondary-service-preview.json'
+        RetryServiceStartIntent = 'private/avd/profile-smb-acl-secondary-service-start-intent.json'
+        RetryServiceStart = 'private/avd/profile-smb-acl-secondary-service-start-result.json'
+        RetryServiceRestoreIntent = 'private/avd/profile-smb-acl-secondary-service-restore-intent.json'
+        RetryServiceRestore = 'private/avd/profile-smb-acl-secondary-service-restore-result.json'
+    }
+}
+
+function Assert-LeafSmbReadRetryClosed {
+    param($Original, $Documents, $Hashes)
+    $closed = $Documents.RetryCloseout; $old = $Documents.RetryPreview; $approval = $Documents.RetryApproval
+    Assert-LeafSmbServiceFields $closed @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.closeout'; status = 'BlockedRootAclNotAcceptedAttemptClosedServiceRestored'; previewSha256 = $Hashes.RetryPreview; protectedAttemptConsumed = $true; mustNotReplay = $true; rootAclAccepted = $false; ownedManagedCommandsVerifiedAbsent = 2; aclWriteRequests = 0; ownershipWriteRequests = 0 }
+    Assert-LeafSmbServiceFields $closed.serviceRestoredAndIndependentlyVerified @{ state = 'Stopped'; startupMode = 'Manual'; nativeVerificationConfigurationWrites = 0; restoreRequired = $false }
+    Assert-LeafSmbServiceFields $approval @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.fresh-read-approval'; status = 'ApprovedOneFreshReadOnlyAttempt'; previousCloseoutSha256 = $Hashes.RetryCloseout; previousPreviewSha256 = $Hashes.RetryPreview; previousInspectionResultSha256 = $Hashes.RetryResult; rootAclRequestLimit = 1; credentialSubmissionLimit = 1; servicePreparationAndOriginalStateRestorationApproved = $true; aclWrites = 0; ownershipWrites = 0; profileEnumeration = $false; profileContentsRead = $false; noOldIntentReplay = $true; noPasswordScriptParameter = $true; noStorageKeysOrSas = $true }
+    Assert-LeafSmbServiceFields $old @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl'; scope = $Original.scope; target = $Original.target; vm = $Original.vm; operatorSha256 = $Original.operatorSha256; credentialSelector = 'TARGET_VM_ADMIN_PASSWORD_DPAPI'; rootAclRequestLimit = 1; aclWrites = 0; configurationWrites = 0; templateSha256 = $Original.templateSha256 }
+    foreach ($entry in @(@{ source = 'identity/Read-ProfileRootAclSmb.ps1'; archive = 'RetryReaderArchive' }, @{ source = 'identity/Set-ProfileSmbLogonService.ps1'; archive = 'RetryServiceArchive' })) {
+        if ($Hashes[$entry.archive] -cnotmatch '^[A-F0-9]{64}$' -or $closed.publicSourceHashes[$entry.source] -cne $Hashes[$entry.archive] -or $approval.sourceHashesBeforeRetry[$entry.source] -cne $Hashes[$entry.archive]) { throw 'ExactApprovedRetrySourceArchivesRequired' }
+    }
+    if ($Hashes.RetryAttemptArchive -cne $old.sources['identity/Read-ProfileRootAclSmb.ps1'] -or $old.sources['identity/Inspect-ProfileRootAclSmb.ps1'] -cne $Original.sources['identity/Inspect-ProfileRootAclSmb.ps1'] -or $old.inputs['.env'] -cne $Original.inputs['.env']) { throw 'UnchangedRetryGuestAndPrivateInputsRequired' }
+    foreach ($kind in @('Probe', 'Inspect')) {
+        $stem = if ($kind -ceq 'Probe') { 'RetryProbe' } else { 'Retry' }; $attempt = $old.attempts[$kind]
+        $intent = $Documents[$stem + 'Intent']; $result = $Documents[$stem + 'Result']; $removal = $Documents[$stem + 'Removal']
+        Assert-LeafSmbServiceFields $intent @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $Hashes.RetryPreview; kind = $kind; nonce = $attempt.nonce; vmId = $old.vm.id; vmInstanceId = $old.vm.vmInstanceId; sourceSha256 = $attempt.sourceSha256; metadataSha256 = $attempt.metadataSha256; commandName = $attempt.commandName; deploymentName = $attempt.deploymentName; operatorApproved = $true; unknownOutcomeMustNotReplay = $true }
+        Assert-LeafSmbServiceFields $result @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $Hashes.RetryPreview; intentSha256 = $Hashes[$stem + 'Intent']; nonce = $attempt.nonce }
+        Assert-LeafSmbServiceFields $result.terminal @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $true; ExecutionState = 'Succeeded'; ExitCode = 0; Accepted = ($kind -ceq 'Probe'); Outcome = $(if ($kind -ceq 'Probe') { 'GuestAccepted' } else { 'GuestNotAccepted' }) }
+        if ($kind -ceq 'Probe') { Assert-LeafSmbServiceFields $result.terminal.Guest @{ Status = 'ProbeVerified'; ExactMemberDomainVerified = $true; SystemVerified = $true; SecondaryLogonRunning = $true } }
+        elseif ($null -ne $result.terminal.Guest) { throw 'ExactConsumedRejectedInspectionRequired' }
+        Assert-LeafSmbServiceFields $removal @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $Hashes.RetryPreview; intentSha256 = $Hashes[$stem + 'Intent']; resultSha256 = $Hashes[$stem + 'Result']; nonce = $attempt.nonce; resourceId = $old.vm.id + '/runCommands/' + $attempt.commandName; httpStatus = 404; verifiedAbsent = $true }
+    }
+    foreach ($operation in @('Start', 'Restore')) {
+        $alias = 'RetryService' + $operation; $proof = $Documents[$alias]
+        Assert-LeafSmbServiceFields $proof @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.secondary-service'; operation = $operation; sourceSha256 = $Hashes.RetryServiceArchive; vmInstanceId = $old.vm.vmInstanceId; previewSha256 = $Hashes.RetryServicePreview; intentSha256 = $Hashes[$alias + 'Intent']; originalServiceState = 'Stopped'; originalStartupMode = 'Manual'; startupModeChanged = $false; restoreRequired = ($operation -ceq 'Start') }
+        Assert-LeafSmbServiceFields $proof.result @{ status = $(if ($operation -ceq 'Start') { 'Started' } else { 'Restored' }); exactMemberDomainVerified = $true; systemVerified = $true; serviceState = $(if ($operation -ceq 'Start') { 'Running' } else { 'Stopped' }); startupMode = 'Manual'; credentialsRead = $false }
+        if ($operation -ceq 'Restore' -and ($proof.result.configurationWrites -notin @(0L, 1L) -or $null -ne $proof.result.serviceProcessSha256)) { throw 'ExactCompletedServiceRestoreRequired' }
+    }
+    $paths = Get-LeafSmbReadRetryInputs
+    foreach ($alias in @('RetryPreview', 'RetryProbeRemoval', 'RetryIntent', 'RetryResult', 'RetryRemoval', 'RetryServiceStart', 'RetryServiceRestore')) { if ($closed.evidence[$paths[$alias]] -cne $Hashes[$alias]) { throw 'ExactClosedRetryEvidenceHashesRequired' } }
+}
+
+function Test-LeafSmbReadRetryClosed {
+    $paths = Get-LeafSmbReadRetryInputs; $hashes = @{}; foreach ($alias in @($paths.Keys) + @('RetryReaderArchive', 'RetryServiceArchive', 'RetryAttemptArchive')) { $hashes[$alias] = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes('synthetic-' + $alias)) }
+    $original = @{ scope = 'OneExistingMemberOneReadOnlyShareRootAcl'; target = @{ tenantId = '00000000-0000-0000-0000-000000000001'; subscriptionId = '00000000-0000-0000-0000-000000000002' }; vm = @{ id = '/synthetic/member'; vmInstanceId = '00000000-0000-0000-0000-000000000003' }; operatorSha256 = 'A' * 64; templateSha256 = 'B' * 64; sources = @{ 'identity/Inspect-ProfileRootAclSmb.ps1' = 'C' * 64 }; inputs = @{ '.env' = 'D' * 64 } }
+    $old = Copy-LeafProfileValue $original; $old.schemaVersion = 1; $old.owner = 'identity.profile-smb-root-acl'; $old.credentialSelector = 'TARGET_VM_ADMIN_PASSWORD_DPAPI'; $old.rootAclRequestLimit = 1; $old.aclWrites = 0; $old.configurationWrites = 0; $old.sources['identity/Read-ProfileRootAclSmb.ps1'] = $hashes.RetryAttemptArchive; $old.attempts = @{}
+    $documents = @{ RetryPreview = $old }
+    foreach ($kind in @('Probe', 'Inspect')) {
+        $stem = if ($kind -ceq 'Probe') { 'RetryProbe' } else { 'Retry' }; $nonce = $(if ($kind -ceq 'Probe') { 'a' } else { 'b' }) * 32
+        $attempt = @{ nonce = $nonce; sourceSha256 = 'E' * 64; metadataSha256 = 'F' * 64; commandName = 'LeafProfileAcl' + $nonce; deploymentName = 'LeafProfileAclDeploy' + $nonce }; $old.attempts[$kind] = $attempt
+        $documents[$stem + 'Intent'] = @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $hashes.RetryPreview; kind = $kind; nonce = $nonce; vmId = $old.vm.id; vmInstanceId = $old.vm.vmInstanceId; sourceSha256 = $attempt.sourceSha256; metadataSha256 = $attempt.metadataSha256; commandName = $attempt.commandName; deploymentName = $attempt.deploymentName; operatorApproved = $true; unknownOutcomeMustNotReplay = $true }
+        $documents[$stem + 'Result'] = @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $hashes.RetryPreview; intentSha256 = $hashes[$stem + 'Intent']; nonce = $nonce; terminal = @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $true; ExecutionState = 'Succeeded'; ExitCode = 0; Accepted = ($kind -ceq 'Probe'); Outcome = $(if ($kind -ceq 'Probe') { 'GuestAccepted' } else { 'GuestNotAccepted' }); Guest = $(if ($kind -ceq 'Probe') { @{ Status = 'ProbeVerified'; ExactMemberDomainVerified = $true; SystemVerified = $true; SecondaryLogonRunning = $true } } else { $null }) } }
+        $documents[$stem + 'Removal'] = @{ schemaVersion = 1; owner = $old.owner; previewSha256 = $hashes.RetryPreview; intentSha256 = $hashes[$stem + 'Intent']; resultSha256 = $hashes[$stem + 'Result']; nonce = $nonce; resourceId = $old.vm.id + '/runCommands/' + $attempt.commandName; httpStatus = 404; verifiedAbsent = $true }
+    }
+    foreach ($operation in @('Start', 'Restore')) { $documents['RetryService' + $operation] = @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.secondary-service'; operation = $operation; sourceSha256 = $hashes.RetryServiceArchive; vmInstanceId = $old.vm.vmInstanceId; previewSha256 = $hashes.RetryServicePreview; intentSha256 = $hashes['RetryService' + $operation + 'Intent']; originalServiceState = 'Stopped'; originalStartupMode = 'Manual'; startupModeChanged = $false; restoreRequired = ($operation -ceq 'Start'); result = @{ status = $(if ($operation -ceq 'Start') { 'Started' } else { 'Restored' }); exactMemberDomainVerified = $true; systemVerified = $true; serviceState = $(if ($operation -ceq 'Start') { 'Running' } else { 'Stopped' }); startupMode = 'Manual'; credentialsRead = $false; configurationWrites = 1; serviceProcessSha256 = $(if ($operation -ceq 'Start') { 'A' * 64 } else { $null }) } } }
+    $sourceHashes = @{ 'identity/Read-ProfileRootAclSmb.ps1' = $hashes.RetryReaderArchive; 'identity/Set-ProfileSmbLogonService.ps1' = $hashes.RetryServiceArchive }
+    $evidence = @{}; foreach ($alias in @('RetryPreview', 'RetryProbeRemoval', 'RetryIntent', 'RetryResult', 'RetryRemoval', 'RetryServiceStart', 'RetryServiceRestore')) { $evidence[$paths[$alias]] = $hashes[$alias] }
+    $documents.RetryCloseout = @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.closeout'; status = 'BlockedRootAclNotAcceptedAttemptClosedServiceRestored'; previewSha256 = $hashes.RetryPreview; protectedAttemptConsumed = $true; mustNotReplay = $true; rootAclAccepted = $false; ownedManagedCommandsVerifiedAbsent = 2; aclWriteRequests = 0; ownershipWriteRequests = 0; serviceRestoredAndIndependentlyVerified = @{ state = 'Stopped'; startupMode = 'Manual'; nativeVerificationConfigurationWrites = 0; restoreRequired = $false }; publicSourceHashes = $sourceHashes; evidence = $evidence }
+    $documents.RetryApproval = @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.fresh-read-approval'; status = 'ApprovedOneFreshReadOnlyAttempt'; previousCloseoutSha256 = $hashes.RetryCloseout; previousPreviewSha256 = $hashes.RetryPreview; previousInspectionResultSha256 = $hashes.RetryResult; rootAclRequestLimit = 1; credentialSubmissionLimit = 1; servicePreparationAndOriginalStateRestorationApproved = $true; aclWrites = 0; ownershipWrites = 0; profileEnumeration = $false; profileContentsRead = $false; noOldIntentReplay = $true; noPasswordScriptParameter = $true; noStorageKeysOrSas = $true; sourceHashesBeforeRetry = $sourceHashes }
+    Assert-LeafSmbReadRetryClosed $original $documents $hashes; $checks = 1
+    foreach ($case in @('Approval', 'Consumed', 'RootAccepted', 'MissingRemoval', 'ServiceRunning', 'SourceArchive', 'OldIntent', 'RestoreHash')) {
+        $changed = Copy-LeafProfileValue $documents; $changedHashes = Copy-LeafProfileValue $hashes
+        switch ($case) { Approval { $changed.RetryApproval.credentialSubmissionLimit = 2 }; Consumed { $changed.RetryCloseout.protectedAttemptConsumed = $false }; RootAccepted { $changed.RetryResult.terminal.Accepted = $true }; MissingRemoval { $changed.RetryRemoval.verifiedAbsent = $false }; ServiceRunning { $changed.RetryServiceRestore.result.serviceState = 'Running' }; SourceArchive { $changedHashes.RetryReaderArchive = '0' * 64 }; OldIntent { $changed.RetryIntent.nonce = 'c' * 32 }; RestoreHash { $changed.RetryCloseout.evidence[$paths.RetryServiceRestore] = '0' * 64 } }
+        $rejected = $false; try { Assert-LeafSmbReadRetryClosed $original $changed $changedHashes } catch { $rejected = $true }; if (-not $rejected) { throw 'UnsafeFreshReadClosureAccepted' }; $checks++
+    }
+    return $checks
+}
+
 function Assert-LeafSmbServicePath {
     param([string]$Relative)
-    if ($Relative -cnotmatch '^(?:(?:identity|avd|nme)/[A-Za-z0-9._/-]+\.(?:ps1|bicep|json|mjs|md)|private/avd/profile-smb-acl-host-before-seclogon\.ps1|private/avd(?:/profile-smb-acl-[a-z-]+\.(?:json|lock)(?:\.[a-f0-9]{32}\.tmp)?)?/?)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'PathRejected' }
+    if ($Relative -cnotmatch '^(?:(?:identity|avd|nme)/[A-Za-z0-9._/-]+\.(?:ps1|bicep|json|mjs|md)|private/avd/profile-smb-acl-(?:host-before-seclogon|reader-before-approved-retry|service-before-approved-retry|reader-with-service-receipt)\.ps1|private/avd(?:/profile-smb-acl-[a-z-]+\.(?:json|lock)(?:\.[a-f0-9]{32}\.tmp)?)?/?)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'PathRejected' }
     $path = [IO.Path]::GetFullPath((Join-Path $root $Relative))
     if (-not $path.StartsWith(($root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'PathRejected' }
     for ($cursor = $path; $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
@@ -431,7 +523,14 @@ function Invoke-LeafSmbServiceSynthetic {
 
 function Test-LeafSmbServiceOffline {
     param([string]$Source)
-    $runtime.Check = 0
+    $runtime.Check = Test-LeafSmbReadRetryClosed
+    foreach ($retry in @($false, $true)) {
+        foreach ($name in @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result', 'lock')) {
+            $runtime.Check++
+            $expected = 'private/avd/profile-smb-acl-' + $(if ($retry) { 'read-retry-service' } else { 'secondary-service' }) + $(if ($name -ceq 'lock') { '.lock' } else { '-' + $name + '.json' })
+            if ((Get-LeafSmbServiceEvidencePath $name $retry) -cne $expected) { throw 'OfflineAssertion' }
+        }
+    }
     foreach ($relative in @('nme/Stage-ProfileAdJoin.mjs', 'nme/Stage-ProfileAdJoinCleanRetry.mjs', 'nme/README.md')) { $runtime.Check++; $null = Assert-LeafSmbServicePath $relative }
     foreach ($relative in @('private/avd/unowned.mjs', 'nme/../identity/Target.ps1', 'nme/unapproved.js')) {
         $runtime.Check++; $rejected = $false
@@ -617,13 +716,19 @@ try {
         ProbeResult = 'private/avd/profile-smb-acl-probe-result.json'
         ProbeRemoval = 'private/avd/profile-smb-acl-probe-removal.json'
     }
+    if ($FreshReadRetry) { $retryInputs = Get-LeafSmbReadRetryInputs; foreach ($alias in $retryInputs.Keys) { $inputPaths[$alias] = $retryInputs[$alias] } }
     $paths = [ordered]@{}
-    foreach ($kind in @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result')) { $paths[$kind] = 'private/avd/profile-smb-acl-secondary-service-' + $kind + '.json' }
-    $lockPath = 'private/avd/profile-smb-acl-secondary-service.lock'
+    foreach ($kind in @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result')) { $paths[$kind] = Get-LeafSmbServiceEvidencePath $kind ([bool]$FreshReadRetry) }
+    $lockPath = Get-LeafSmbServiceEvidencePath lock ([bool]$FreshReadRetry)
     Assert-LeafSmbServicePrivatePaths (@($inputPaths.Values) + @($paths.Values) + @($lockPath))
     $lock = [IO.FileStream]::new((Assert-LeafSmbServicePath $lockPath), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
     $inputs = @{}; $inputHashes = @{}
     foreach ($kind in $inputPaths.Keys) { $inputs[$kind] = ConvertFrom-LeafSmbServiceJson (Open-LeafSmbServiceFile $inputPaths[$kind]); $inputHashes[$kind] = $files[$inputPaths[$kind]].sha256 }
+    if ($FreshReadRetry) {
+        $archives = Get-LeafSmbReadRetryInputs -Archives
+        foreach ($alias in $archives.Keys) { Assert-LeafSmbServicePrivatePaths @($archives[$alias]); $null = Open-LeafSmbServiceFile $archives[$alias]; $inputHashes[$alias] = $files[$archives[$alias]].sha256 }
+        Assert-LeafSmbReadRetryClosed $inputs.Original $inputs $inputHashes
+    }
     $oldSources = Get-LeafSmbSources
     $oldProbeHash = Get-LeafProfileHash ([Text.Encoding]::UTF8.GetBytes($oldSources.Probe.Replace("`r`n", "`n").TrimEnd() + "`n"))
     $metadata = Assert-LeafSmbServiceOriginal $inputs.Original $inputs $inputHashes $oldProbeHash
