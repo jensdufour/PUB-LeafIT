@@ -32,7 +32,3 @@ resource inspection 'Microsoft.Compute/virtualMachines/runCommands@2024-07-01' =
     runAsPassword: runAsPassword
   }
 }
-
-output resultText string = inspection.properties.instanceView.?output ?? ''
-output executionState string = inspection.properties.instanceView.?executionState ?? 'Unknown'
-output exitCode int = inspection.properties.instanceView.?exitCode ?? -1

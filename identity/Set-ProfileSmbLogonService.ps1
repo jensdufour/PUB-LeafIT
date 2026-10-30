@@ -5,7 +5,10 @@ param(
     [switch]$OperatorApproved,
     [string]$PreviewSha256,
     [switch]$CheckOnly,
-    [switch]$FreshReadRetry
+    [switch]$FreshReadRetry,
+    [switch]$CaptureRecovery,
+    [switch]$AccessDiagnostic,
+    [switch]$NativeReadControl
 )
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
@@ -107,10 +110,87 @@ function Invoke-LeafSmbServiceGuest {
 }
 
 function Get-LeafSmbServiceEvidencePath {
-    param([string]$Name, [bool]$Retry = $false)
+    param([string]$Name, [bool]$Retry = $false, [bool]$Capture = $false, [bool]$Access = $false, [bool]$Native = $false)
     if ($Name -cnotin @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result', 'lock')) { throw 'OwnedServiceEvidenceNameRequired' }
-    $prefix = 'private/avd/profile-smb-acl-' + $(if ($Retry) { 'read-retry-service' } else { 'secondary-service' })
+    $prefix = 'private/avd/profile-smb-acl-' + $(if ($Native) { 'native-service' } elseif ($Access) { 'access-service' } elseif ($Capture) { 'capture-service' } elseif ($Retry) { 'read-retry-service' } else { 'secondary-service' })
     return $prefix + $(if ($Name -ceq 'lock') { '.lock' } else { '-' + $Name + '.json' })
+}
+
+function Get-LeafSmbNativeProofPaths {
+    return [ordered]@{
+        NativePrevious = 'private/avd/profile-smb-acl-access-read-preview.json'
+        NativeResult = 'private/avd/profile-smb-acl-access-read-result.json'
+        NativeProbeRemoval = 'private/avd/profile-smb-acl-access-read-probe-removal.json'
+        NativeRemoval = 'private/avd/profile-smb-acl-access-read-removal.json'
+        NativeRestore = 'private/avd/profile-smb-acl-access-service-restore-result.json'
+    }
+}
+
+function Assert-LeafSmbNativeProof {
+    param($Vm, $Documents, $Hashes)
+    $previous = $Documents.NativePrevious
+    Assert-LeafSmbServiceFields $previous @{ vm = $Vm }
+    Assert-LeafSmbServiceFields $Documents.NativeResult @{ owner = $previous.owner; previewSha256 = $Hashes.NativePrevious; nonce = $previous.attempts.Inspect.nonce }
+    Assert-LeafSmbServiceFields $Documents.NativeResult.terminal @{ Found = $true; Owned = $true; Terminal = $true; ExecutionState = 'Succeeded'; ExitCode = 0; Accepted = $false; Outcome = 'GuestNotAccepted' }
+    Assert-LeafSmbServiceFields $Documents.NativeResult.terminal.Guest @{ Status = 'Stopped'; Nonce = $previous.attempts.Inspect.nonce; Reason = 'RootAclReadFailed'; ExactMemberDomainVerified = $true; ExactAdministratorVerified = $true; AdminGroupInTokenVerified = $true; PrivateDnsVerified = $true; PrivateSmbVerified = $true; RootAclRequests = 1; RootAcl = $null; RootAclErrorCode = -1; AclWrites = 0; ConfigurationWrites = 0 }
+    foreach ($entry in @(@{ alias = 'NativeProbeRemoval'; kind = 'Probe' }, @{ alias = 'NativeRemoval'; kind = 'Inspect' })) { $attempt = $previous.attempts[$entry.kind]; Assert-LeafSmbServiceFields $Documents[$entry.alias] @{ owner = $previous.owner; previewSha256 = $Hashes.NativePrevious; nonce = $attempt.nonce; resourceId = $Vm.id + '/runCommands/' + $attempt.commandName; httpStatus = 404; verifiedAbsent = $true } }
+    Assert-LeafSmbServiceFields $Documents.NativeRestore @{ owner = 'identity.profile-smb-root-acl.secondary-service'; operation = 'Restore'; vmInstanceId = $Vm.vmInstanceId; restoreRequired = $false; startupModeChanged = $false }
+    Assert-LeafSmbServiceFields $Documents.NativeRestore.result @{ status = 'Restored'; serviceState = 'Stopped'; startupMode = 'Manual'; exactMemberDomainVerified = $true; systemVerified = $true; credentialsRead = $false }
+}
+
+function Get-LeafSmbAccessProofPaths {
+    return [ordered]@{
+        AccessPrevious = 'private/avd/profile-smb-acl-capture-read-preview.json'
+        AccessWrapped = 'private/avd/profile-smb-acl-capture-read-wrap-diagnostic.json'
+        AccessProbeRemoval = 'private/avd/profile-smb-acl-capture-read-probe-removal.json'
+        AccessRemoval = 'private/avd/profile-smb-acl-capture-read-removal.json'
+        AccessRestore = 'private/avd/profile-smb-acl-capture-service-restore-result.json'
+    }
+}
+
+function Assert-LeafSmbAccessProof {
+    param($Vm, $Documents, $Hashes)
+    Assert-LeafSmbServiceFields $Documents.AccessPrevious @{ vm = $Vm }
+    Assert-LeafSmbServiceFields $Documents.AccessWrapped @{ owner = 'identity.profile-smb-root-acl.owned-wrap-diagnostic'; previewSha256 = $Hashes.AccessPrevious; commandOwned = $true; fixedWidthAscii = $true; jsonParsed = $true; nonceVerified = $true; credentialReads = 0; guestSubmissions = 0; newSmbRequests = 0 }
+    Assert-LeafSmbServiceFields $Documents.AccessWrapped.validatedGuest @{ Status = 'Stopped'; Nonce = $Documents.AccessPrevious.attempts.Inspect.nonce; Reason = 'RootAclReadFailed'; ExactMemberDomainVerified = $true; ExactAdministratorVerified = $true; AdminGroupInTokenVerified = $true; PrivateDnsVerified = $true; PrivateSmbVerified = $true; RootAclRequests = 1; RootAcl = $null; AclWrites = 0; ConfigurationWrites = 0 }
+    foreach ($entry in @(@{ alias = 'AccessProbeRemoval'; kind = 'Probe' }, @{ alias = 'AccessRemoval'; kind = 'Inspect' })) {
+        $attempt = $Documents.AccessPrevious.attempts[$entry.kind]
+        Assert-LeafSmbServiceFields $Documents[$entry.alias] @{ owner = $Documents.AccessPrevious.owner; previewSha256 = $Hashes.AccessPrevious; nonce = $attempt.nonce; resourceId = $Vm.id + '/runCommands/' + $attempt.commandName; httpStatus = 404; verifiedAbsent = $true }
+    }
+    Assert-LeafSmbServiceFields $Documents.AccessRestore @{ owner = 'identity.profile-smb-root-acl.secondary-service'; operation = 'Restore'; vmInstanceId = $Vm.vmInstanceId; restoreRequired = $false; startupModeChanged = $false }
+    Assert-LeafSmbServiceFields $Documents.AccessRestore.result @{ status = 'Restored'; serviceState = 'Stopped'; startupMode = 'Manual'; exactMemberDomainVerified = $true; systemVerified = $true; credentialsRead = $false }
+}
+
+function Get-LeafSmbCaptureProofPaths {
+    return [ordered]@{
+        CaptureClosed = 'private/avd/profile-smb-acl-read-retry-closeout.json'
+        CapturePrevious = 'private/avd/profile-smb-acl-read-retry-preview.json'
+        CaptureRestore = 'private/avd/profile-smb-acl-read-retry-service-restore-result.json'
+        CapturePreview = 'private/avd/profile-smb-acl-capture-canary-preview.json'
+        CaptureIntent = 'private/avd/profile-smb-acl-capture-canary-probe-intent.json'
+        CaptureResult = 'private/avd/profile-smb-acl-capture-canary-probe-result.json'
+        CaptureRemoval = 'private/avd/profile-smb-acl-capture-canary-probe-removal.json'
+    }
+}
+
+function Assert-LeafSmbCaptureProof {
+    param($Vm, $Documents, $Hashes)
+    $closed = $Documents.CaptureClosed; $previous = $Documents.CapturePrevious; $preview = $Documents.CapturePreview
+    Assert-LeafSmbServiceFields $closed @{ owner = 'identity.profile-smb-root-acl.fresh-closeout'; status = 'ApprovedFreshAttemptConsumedRootAclNotAcceptedServiceRestored'; previewSha256 = $Hashes.CapturePrevious; protectedAttemptConsumed = $true; rootAclAccepted = $false; ownedManagedCommandsVerifiedAbsent = 2 }
+    Assert-LeafSmbServiceFields $closed.serviceRestoration @{ state = 'Stopped'; startupMode = 'Manual'; restoreRequired = $false }
+    Assert-LeafSmbServiceFields $previous @{ vm = $Vm }
+    Assert-LeafSmbServiceFields $preview @{ owner = 'identity.profile-smb-root-acl'; vm = $Vm; target = $previous.target; selectors = $previous.selectors; operatorSha256 = $previous.operatorSha256; credentialSelector = 'None'; rootAclRequestLimit = 0; aclWrites = 0; configurationWrites = 0 }
+    Assert-LeafSmbServiceFields $preview.captureCanary @{ previousCloseoutSha256 = $Hashes.CaptureClosed; previousPreviewSha256 = $Hashes.CapturePrevious; credentialReadsAllowed = 0; rootAclRequestsAllowed = 0 }
+    $probe = $preview.attempts.Probe
+    Assert-LeafSmbServiceFields $Documents.CaptureIntent @{ owner = $preview.owner; previewSha256 = $Hashes.CapturePreview; kind = 'Probe'; nonce = $probe.nonce; vmId = $Vm.id; vmInstanceId = $Vm.vmInstanceId; sourceSha256 = $probe.sourceSha256; metadataSha256 = $probe.metadataSha256; operatorApproved = $true; unknownOutcomeMustNotReplay = $true }
+    Assert-LeafSmbServiceFields $Documents.CaptureResult @{ owner = $preview.owner; previewSha256 = $Hashes.CapturePreview; intentSha256 = $Hashes.CaptureIntent; nonce = $probe.nonce }
+    Assert-LeafSmbServiceFields $Documents.CaptureResult.terminal @{ Found = $true; Owned = $true; Terminal = $true; ExecutionState = 'Succeeded'; ExitCode = 0; Accepted = $false; Outcome = 'GuestNotAccepted' }
+    Assert-LeafSmbServiceFields $Documents.CaptureResult.terminal.Guest @{ Status = 'Stopped'; Nonce = $probe.nonce; Reason = 'ProbeFailed'; ExactMemberDomainVerified = $true; SystemVerified = $true; SecondaryLogonRunning = $false; RootAclRequests = 0; PasswordReceivedByScript = $false; AclWrites = 0; ConfigurationWrites = 0 }
+    Assert-LeafSmbServiceFields $Documents.CaptureResult.terminal.Diagnostic @{ Stage = 'GuestStopped'; StderrPresent = $false }
+    Assert-LeafSmbServiceFields $Documents.CaptureRemoval @{ owner = $preview.owner; previewSha256 = $Hashes.CapturePreview; intentSha256 = $Hashes.CaptureIntent; resultSha256 = $Hashes.CaptureResult; nonce = $probe.nonce; resourceId = $Vm.id + '/runCommands/' + $probe.commandName; httpStatus = 404; verifiedAbsent = $true }
+    Assert-LeafSmbServiceFields $Documents.CaptureRestore @{ operation = 'Restore'; vmInstanceId = $Vm.vmInstanceId; restoreRequired = $false }
+    Assert-LeafSmbServiceFields $Documents.CaptureRestore.result @{ status = 'Restored'; serviceState = 'Stopped'; startupMode = 'Manual'; credentialsRead = $false }
+    if ($closed.evidence['private/avd/profile-smb-acl-read-retry-service-restore-result.json'] -cne $Hashes.CaptureRestore -or $previous.inputs['.env'] -cne $preview.inputs['.env']) { throw 'ExactRestoredCaptureSourceTargetRequired' }
 }
 
 function Get-LeafSmbReadRetryInputs {
@@ -199,7 +279,7 @@ function Test-LeafSmbReadRetryClosed {
 
 function Assert-LeafSmbServicePath {
     param([string]$Relative)
-    if ($Relative -cnotmatch '^(?:(?:identity|avd|nme)/[A-Za-z0-9._/-]+\.(?:ps1|bicep|json|mjs|md)|private/avd/profile-smb-acl-(?:host-before-seclogon|reader-before-approved-retry|service-before-approved-retry|reader-with-service-receipt)\.ps1|private/avd(?:/profile-smb-acl-[a-z-]+\.(?:json|lock)(?:\.[a-f0-9]{32}\.tmp)?)?/?)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'PathRejected' }
+    if ($Relative -cnotmatch '^(?:(?:identity|avd|nme)/[A-Za-z0-9._/-]+\.(?:ps1|bicep|json|mjs|md)|private/avd/profile-smb-acl-(?:host-before-seclogon|reader-before-approved-retry|service-before-approved-retry|reader-with-service-receipt|inspect-before-access-diagnostic)\.ps1|private/avd/profile-smb-acl-template-before-output-capture\.bicep|private/avd(?:/profile-smb-acl-[a-z-]+\.(?:json|lock)(?:\.[a-f0-9]{32}\.tmp)?)?/?)$' -or $Relative -match '(?:^|/)\.\.(?:/|$)|//') { throw 'PathRejected' }
     $path = [IO.Path]::GetFullPath((Join-Path $root $Relative))
     if (-not $path.StartsWith(($root.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar), [StringComparison]::OrdinalIgnoreCase)) { throw 'PathRejected' }
     for ($cursor = $path; $cursor; $cursor = [IO.Path]::GetDirectoryName($cursor)) {
@@ -695,6 +775,9 @@ if ($started.status -cne 'Started' -or $restored.status -cne 'Restored' -or $rep
 }
 
 try {
+    if ($CaptureRecovery -and $FreshReadRetry) { throw 'SeparateCaptureServiceNamespaceRequired' }
+    if ($AccessDiagnostic -and -not $CaptureRecovery) { throw 'AccessDiagnosticRequiresVerifiedCapture' }
+    if ($NativeReadControl -and -not $AccessDiagnostic) { throw 'NativeReadRequiresClosedAccessDiagnostic' }
     if ($CheckOnly) { if ($Mode -cnotin @('Preview', 'CheckOnly')) { throw 'ArgumentsRejected' }; $Mode = 'CheckOnly' }
     if (($Mode -cin @('Preview', 'Verify', 'CheckOnly') -and ($OperatorApproved -or $PreviewSha256)) -or ($Mode -cin @('Start', 'Restore') -and (-not $OperatorApproved -or $PreviewSha256 -cnotmatch '^[A-F0-9]{64}$'))) { throw 'ArgumentsRejected' }
     foreach ($library in @(
@@ -717,13 +800,19 @@ try {
         ProbeRemoval = 'private/avd/profile-smb-acl-probe-removal.json'
     }
     if ($FreshReadRetry) { $retryInputs = Get-LeafSmbReadRetryInputs; foreach ($alias in $retryInputs.Keys) { $inputPaths[$alias] = $retryInputs[$alias] } }
+    if ($CaptureRecovery) { $captureInputs = Get-LeafSmbCaptureProofPaths; foreach ($alias in $captureInputs.Keys) { $inputPaths[$alias] = $captureInputs[$alias] } }
+    if ($AccessDiagnostic) { $accessInputs = Get-LeafSmbAccessProofPaths; foreach ($alias in $accessInputs.Keys) { $inputPaths[$alias] = $accessInputs[$alias] } }
+    if ($NativeReadControl) { $nativeInputs = Get-LeafSmbNativeProofPaths; foreach ($alias in $nativeInputs.Keys) { $inputPaths[$alias] = $nativeInputs[$alias] } }
     $paths = [ordered]@{}
-    foreach ($kind in @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result')) { $paths[$kind] = Get-LeafSmbServiceEvidencePath $kind ([bool]$FreshReadRetry) }
-    $lockPath = Get-LeafSmbServiceEvidencePath lock ([bool]$FreshReadRetry)
+    foreach ($kind in @('preview', 'state', 'start-intent', 'start-result', 'restore-intent', 'restore-result')) { $paths[$kind] = Get-LeafSmbServiceEvidencePath $kind ([bool]$FreshReadRetry) ([bool]$CaptureRecovery) ([bool]$AccessDiagnostic) ([bool]$NativeReadControl) }
+    $lockPath = Get-LeafSmbServiceEvidencePath lock ([bool]$FreshReadRetry) ([bool]$CaptureRecovery) ([bool]$AccessDiagnostic) ([bool]$NativeReadControl)
     Assert-LeafSmbServicePrivatePaths (@($inputPaths.Values) + @($paths.Values) + @($lockPath))
     $lock = [IO.FileStream]::new((Assert-LeafSmbServicePath $lockPath), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
     $inputs = @{}; $inputHashes = @{}
     foreach ($kind in $inputPaths.Keys) { $inputs[$kind] = ConvertFrom-LeafSmbServiceJson (Open-LeafSmbServiceFile $inputPaths[$kind]); $inputHashes[$kind] = $files[$inputPaths[$kind]].sha256 }
+    if ($CaptureRecovery) { Assert-LeafSmbCaptureProof $inputs.Original.vm $inputs $inputHashes }
+    if ($AccessDiagnostic) { Assert-LeafSmbAccessProof $inputs.Original.vm $inputs $inputHashes }
+    if ($NativeReadControl) { Assert-LeafSmbNativeProof $inputs.Original.vm $inputs $inputHashes }
     if ($FreshReadRetry) {
         $archives = Get-LeafSmbReadRetryInputs -Archives
         foreach ($alias in $archives.Keys) { Assert-LeafSmbServicePrivatePaths @($archives[$alias]); $null = Open-LeafSmbServiceFile $archives[$alias]; $inputHashes[$alias] = $files[$archives[$alias]].sha256 }
@@ -738,6 +827,23 @@ try {
         if ($relative -cnotmatch '^(?:identity|avd|nme)/') { throw 'PublicSourceOnlyRequired' }
         $null = Open-LeafSmbServiceFile $relative
         if ($files[$relative].sha256 -cne $inputs.Original.sources[$relative]) {
+            if ($AccessDiagnostic -and $relative -ceq 'identity/Inspect-ProfileRootAclSmb.ps1') {
+                $archive = 'private/avd/profile-smb-acl-inspect-before-access-diagnostic.ps1'
+                Assert-LeafSmbServicePrivatePaths @($archive)
+                $null = Open-LeafSmbServiceFile $archive
+                if ($files[$archive].sha256 -cne $inputs.Original.sources[$relative]) { throw 'ExactOriginalReadOnlyGuestArchiveRequired' }
+                continue
+            }
+            if ($CaptureRecovery -and $relative -ceq 'identity/profile-root-acl-smb.bicep') {
+                $archive = 'private/avd/profile-smb-acl-template-before-output-capture.bicep'
+                Assert-LeafSmbServicePrivatePaths @($archive)
+                $oldTemplate = Open-LeafSmbServiceFile $archive
+                if ($files[$archive].sha256 -cne $inputs.Original.sources[$relative]) { throw 'ExactOriginalTemplateArchiveRequired' }
+                $expected = $oldTemplate.Replace("`r`n", "`n").TrimEnd()
+                foreach ($line in @("output resultText string = inspection.properties.instanceView.?output ?? ''", "output executionState string = inspection.properties.instanceView.?executionState ?? 'Unknown'", 'output exitCode int = inspection.properties.instanceView.?exitCode ?? -1')) { if (-not $expected.Contains($line)) { throw 'OnlyRedundantTemplateOutputsMayChange' }; $expected = $expected.Replace($line, '').TrimEnd() }
+                if ((Open-LeafSmbServiceFile $relative).Replace("`r`n", "`n").TrimEnd() -cne $expected.TrimEnd()) { throw 'OnlyRedundantTemplateOutputsMayChange' }
+                continue
+            }
             if ($relative -cne 'identity/Read-ProfileRootAclSmb.ps1') { throw 'OriginalPublicSourceChanged' }
             $archive = 'private/avd/profile-smb-acl-host-before-seclogon.ps1'
             Assert-LeafSmbServicePrivatePaths @($archive)

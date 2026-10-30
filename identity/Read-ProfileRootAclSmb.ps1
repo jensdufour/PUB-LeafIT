@@ -5,7 +5,11 @@ param(
     [switch]$OperatorApproved,
     [string]$PreviewSha256,
     [switch]$SecondaryLogonRecovery,
-    [switch]$FreshReadRetry
+    [switch]$FreshReadRetry,
+    [switch]$CaptureCanary,
+    [switch]$CaptureRecovery,
+    [switch]$AccessDiagnostic,
+    [switch]$NativeReadControl
 )
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
@@ -51,7 +55,9 @@ function Get-LeafSmbTextHash {
 
 function Assert-LeafSmbTemplate {
     param($Template)
-    Assert-LeafAclHostKeys $Template @('$schema', 'contentVersion', 'metadata', 'parameters', 'resources', 'outputs')
+    $keys = @('$schema', 'contentVersion', 'metadata', 'parameters', 'resources')
+    if ($Template.Contains('outputs')) { $keys += 'outputs'; if ($Template.outputs -isnot [Collections.IDictionary] -or $Template.outputs.Count) { throw 'DeploymentOutputsNotUsedForCapture' } }
+    Assert-LeafAclHostKeys $Template $keys
     if ($Template['$schema'] -cne 'https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#' -or $Template.contentVersion -cne '1.0.0.0') { throw 'ExactCompiledTemplateRequired' }
     $names = @('location', 'vmName', 'runCommandName', 'scriptText', 'metadataBase64', 'runAsUser', 'runAsPassword')
     Assert-LeafAclHostKeys $Template.parameters $names
@@ -70,17 +76,6 @@ function Assert-LeafSmbTemplate {
     if ($properties.source.script -cne "[parameters('scriptText')]" -or $properties.parameters -isnot [array] -or $properties.parameters.Count -ne 1) { throw 'InlineMetadataOnlyGuestRequired' }
     Assert-LeafAclHostKeys $properties.parameters[0] @('name', 'value')
     if ($properties.parameters[0].name -cne 'MetadataBase64' -or $properties.parameters[0].value -cne "[parameters('metadataBase64')]") { throw 'NoGuestPasswordParameterAllowed' }
-    Assert-LeafAclHostKeys $Template.outputs @('resultText', 'executionState', 'exitCode')
-    $reference = "reference(resourceId('Microsoft.Compute/virtualMachines/runCommands', parameters('vmName'), parameters('runCommandName')), '2024-07-01').instanceView"
-    $expectedOutputs = @{
-        resultText = @{ type = 'string'; value = "[coalesce(tryGet($reference, 'output'), '')]" }
-        executionState = @{ type = 'string'; value = "[coalesce(tryGet($reference, 'executionState'), 'Unknown')]" }
-        exitCode = @{ type = 'int'; value = "[coalesce(tryGet($reference, 'exitCode'), -1)]" }
-    }
-    foreach ($name in @($Template.outputs.Keys)) {
-        Assert-LeafAclHostKeys $Template.outputs[$name] @('type', 'value')
-        if (-not (Test-LeafProfileEqual $Template.outputs[$name] $expectedOutputs[$name])) { throw 'FixedInstanceViewOutputsRequired' }
-    }
 }
 
 function Get-LeafSmbCompiledTemplate {
@@ -185,15 +180,29 @@ function Assert-LeafSmbProjection {
     foreach ($field in @('RawSddlReturned', 'FileContentsRead')) { if ($Acl[$field] -isnot [bool] -or $Acl[$field]) { throw 'ReadOnlyProjectionRequired' } }
 }
 
+function ConvertFrom-LeafSmbConsoleWrap {
+    param([string]$Output)
+    $lines = @($Output -split '\r?\n' | Where-Object { $_.Length })
+    if ($lines.Count -lt 2 -or $lines.Count -gt 16 -or $Output -match '[^\x20-\x7e\r\n]') { return $Output }
+    for ($index = 0; $index -lt ($lines.Count - 1); $index++) { if ($lines[$index].Length -ne 256) { return $Output } }
+    if ($lines[-1].Length -gt 256) { return $Output }
+    return ($lines -join '')
+}
+
 function Read-LeafSmbGuestMarker {
     param([string]$Output, $Attempt)
     if ([Text.Encoding]::UTF8.GetByteCount($Output) -gt 3600) { throw 'GuestOutputIncompleteOrOverBudget' }
+    $Output = ConvertFrom-LeafSmbConsoleWrap $Output
     $lines = @($Output -split '\r?\n' | Where-Object { $_.Length })
     $marker = if ($Attempt.kind -ceq 'Probe') { 'LEAFIT_PROFILE_SMB_LOGON_PROBE=' } else { 'LEAFIT_PROFILE_SMB_ROOT_ACL=' }
     if ($lines.Count -ne 1 -or -not $lines[0].StartsWith($marker, [StringComparison]::Ordinal)) { throw 'OneCompleteGuestMarkerRequired' }
     $result = ConvertFrom-LeafAclHostJson $lines[0].Substring($marker.Length) -Limit 3600
     $common = @('schemaVersion', 'Status', 'Nonce', 'Reason', 'ExactMemberDomainVerified', 'RootAclRequests', 'PasswordReceivedByScript', 'FileContentsRead', 'ProfileEnumeration', 'AclWrites', 'ConfigurationWrites')
     $fields = if ($Attempt.kind -ceq 'Probe') { @('SystemVerified', 'SecondaryLogonRunning') } else { @('ExactAdministratorVerified', 'AdminGroupInTokenVerified', 'PrivateDnsVerified', 'PrivateSmbVerified', 'RootAcl') }
+    if ($Attempt.kind -ceq 'Inspect' -and $result.Contains('RootAclErrorCode')) {
+        $fields += 'RootAclErrorCode'
+        if (($result.RootAclErrorCode -isnot [long] -and $result.RootAclErrorCode -isnot [int]) -or $result.RootAclErrorCode -lt -1 -or $result.RootAclErrorCode -gt 65535 -or ($result.Reason -cne 'RootAclReadFailed' -and $result.RootAclErrorCode -ne -1)) { throw 'NumericRootAclErrorCodeRequired' }
+    }
     Assert-LeafAclHostKeys $result ($common + $fields)
     Assert-LeafAclHostInteger $result.schemaVersion 1
     if ($result.Nonce -cne $Attempt.nonce -or $result.Status -cnotin @('Inspected', 'ProbeVerified', 'Stopped')) { throw 'ExactGuestNonceRequired' }
@@ -226,12 +235,13 @@ function Read-LeafSmbGuestMarker {
 }
 
 function Get-LeafSmbSources {
+    param([bool]$UseNativeReadControl = $false)
     $tokens = $errors = $null
     $worker = Get-LeafProfileRootAclWorkerSource
     $ast = [Management.Automation.Language.Parser]::ParseInput($worker, [ref]$tokens, [ref]$errors)
     $projection = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -ceq 'ConvertTo-LeafProfileRootAclProjection' }, $false))
     if ($errors.Count -or $projection.Count -ne 1) { throw 'OriginalAclProjectorRequired' }
-    $source = Get-LeafSmbRootAclSource $projection[0].Extent.Text
+    $source = Get-LeafSmbRootAclSource $projection[0].Extent.Text -NativeReadControl:$UseNativeReadControl
     $ast = [Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw 'ComposedGuestSyntaxRejected' }
     $helpers = foreach ($name in @('GetSmbIdentityHash', 'AssertSmbRootMetadata')) {
@@ -268,7 +278,7 @@ finally { if ($identity) { $identity.Dispose() }; $identity = $metadata = $Metad
 function Get-LeafSmbEvidencePath {
     param([string]$Name, [switch]$Original)
     if ($Name -cnotin @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) { throw 'OwnedEvidenceNameRequired' }
-    return 'private/avd/profile-smb-acl-' + $(if (-not $Original) { if ($FreshReadRetry) { 'read-retry-' } elseif ($SecondaryLogonRecovery) { 'seclogon-' } }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
+    return 'private/avd/profile-smb-acl-' + $(if (-not $Original) { if ($NativeReadControl) { 'native-read-' } elseif ($AccessDiagnostic) { 'access-read-' } elseif ($CaptureRecovery) { 'capture-read-' } elseif ($CaptureCanary) { 'capture-canary-' } elseif ($FreshReadRetry) { 'read-retry-' } elseif ($SecondaryLogonRecovery) { 'seclogon-' } }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
 }
 
 function Assert-LeafSmbPrivatePaths {
@@ -500,6 +510,14 @@ function Open-LeafSmbArmSession {
     }
 }
 
+function Assert-LeafSmbCaptureDiagnostic {
+    param($Diagnostic)
+    Assert-LeafAclHostKeys $Diagnostic @('Stage', 'StdoutBytes', 'NonEmptyLines', 'StderrPresent')
+    if ($Diagnostic.Stage -cnotin @('ExecutionNotSuccessful', 'TimingNotAccepted', 'StderrPresent', 'OutputMissing', 'OutputOverBudget', 'MarkerMismatch', 'JsonShapeRejected', 'VocabularyRejected', 'GuestContractRejected', 'GuestAccepted', 'GuestStopped') -or $Diagnostic.StderrPresent -isnot [bool]) { throw 'FixedCaptureDiagnosticRequired' }
+    foreach ($field in @('StdoutBytes', 'NonEmptyLines')) { if (($Diagnostic[$field] -isnot [long] -and $Diagnostic[$field] -isnot [int]) -or $Diagnostic[$field] -lt -1 -or $Diagnostic[$field] -gt 262144) { throw 'BoundedCaptureCountRequired' } }
+    if ($Diagnostic.StderrPresent -ne ($Diagnostic.Stage -ceq 'StderrPresent')) { throw 'CaptureStderrFlagMismatch' }
+}
+
 function Invoke-LeafSmbHttp {
     param($Data, $Attempt, [ValidateSet('GET', 'PUT', 'DELETE')][string]$Method, [Security.SecureString]$Password, [scriptblock]$SyntheticSend)
     $kind = if ($Method -ceq 'PUT') { 'Deployment' } else { 'Command' }
@@ -549,20 +567,28 @@ function Invoke-LeafSmbHttp {
         if (-not $properties.TryGetProperty('instanceView', [ref]$view) -or $view.ValueKind -eq [Text.Json.JsonValueKind]::Null) { return @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $false } }
         $state = [Text.Json.JsonElement]::new()
         if (-not $view.TryGetProperty('executionState', [ref]$state) -or $state.ValueKind -ne [Text.Json.JsonValueKind]::String -or $state.GetString() -cnotin @('Succeeded', 'Failed', 'TimedOut', 'Canceled')) { return @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $false } }
-        $result = @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $true; ExecutionState = $state.GetString(); ExitCode = $null; Accepted = $false; Outcome = 'GuestNotAccepted'; Guest = $null }
+        $diagnostic = @{ Stage = 'ExecutionNotSuccessful'; StdoutBytes = -1; NonEmptyLines = -1; StderrPresent = $false }
+        $result = @{ HttpStatus = 200; Found = $true; Owned = $true; Terminal = $true; ExecutionState = $state.GetString(); ExitCode = $null; Accepted = $false; Outcome = 'GuestNotAccepted'; Guest = $null; Diagnostic = $diagnostic }
         $exit = [Text.Json.JsonElement]::new()
         if ($view.TryGetProperty('exitCode', [ref]$exit) -and $exit.ValueKind -eq [Text.Json.JsonValueKind]::Number) { $result.ExitCode = $exit.GetInt32() }
         if ($result.ExecutionState -cne 'Succeeded' -or $result.ExitCode -ne 0) { return $result }
+        $diagnostic.Stage = 'TimingNotAccepted'
         $started = [datetimeoffset]::MinValue; $ended = [datetimeoffset]::MinValue
         if (-not [datetimeoffset]::TryParse($view.GetProperty('startTime').GetString(), [ref]$started) -or -not [datetimeoffset]::TryParse($view.GetProperty('endTime').GetString(), [ref]$ended) -or $ended -lt $started) { return $result }
         $errorOutput = [Text.Json.JsonElement]::new()
-        if ($view.TryGetProperty('error', [ref]$errorOutput) -and $errorOutput.ValueKind -ne [Text.Json.JsonValueKind]::Null -and ($errorOutput.ValueKind -ne [Text.Json.JsonValueKind]::String -or -not [string]::IsNullOrWhiteSpace($errorOutput.GetString()))) { return $result }
+        if ($view.TryGetProperty('error', [ref]$errorOutput) -and $errorOutput.ValueKind -ne [Text.Json.JsonValueKind]::Null -and ($errorOutput.ValueKind -ne [Text.Json.JsonValueKind]::String -or -not [string]::IsNullOrWhiteSpace($errorOutput.GetString()))) { $diagnostic.Stage = 'StderrPresent'; $diagnostic.StderrPresent = $true; return $result }
         try {
+            $diagnostic.Stage = 'OutputMissing'
             $output = $view.GetProperty('output').GetString()
-            if ([Text.Encoding]::UTF8.GetByteCount($output) -gt 3600) { throw 'Rejected' }
+            $diagnostic.StdoutBytes = [Text.Encoding]::UTF8.GetByteCount($output)
+            $diagnostic.Stage = 'OutputOverBudget'
+            if ($diagnostic.StdoutBytes -gt 3600) { throw 'Rejected' }
+            $output = ConvertFrom-LeafSmbConsoleWrap $output
             $marker = if ($Attempt.kind -ceq 'Probe') { 'LEAFIT_PROFILE_SMB_LOGON_PROBE=' } else { 'LEAFIT_PROFILE_SMB_ROOT_ACL=' }
             $lines = @($output -split '\r?\n' | Where-Object { $_.Length })
+            $diagnostic.NonEmptyLines = $lines.Count; $diagnostic.Stage = 'MarkerMismatch'
             if ($lines.Count -ne 1 -or -not $lines[0].StartsWith($marker, [StringComparison]::Ordinal)) { throw 'Rejected' }
+            $diagnostic.Stage = 'JsonShapeRejected'
             $markerDocument = [Text.Json.JsonDocument]::Parse($lines[0].Substring($marker.Length))
             $pending.Clear(); $pending.Push($markerDocument.RootElement)
             $vocabulary = @('Inspected', 'ProbeVerified', 'Stopped', 'ProbeFailed', 'ExactMemberDomainMismatch', 'ExactAdministratorMismatch', 'AdministratorGroupMissingFromLogonToken', 'PrivateDnsMismatch', 'PrivateSmbUnavailable', 'RootAclReadFailed', 'RootAclProjectionFailed', 'Unset', 'CreatorOwner', 'System', 'AuthenticatedUsers', 'Everyone', 'BuiltinAdministrators', 'BuiltinUsers', 'ExactPilotGroup', 'DomainAdministrators', 'DomainUsers', 'OtherSid', 'AccessAllowed', 'AccessDenied')
@@ -571,18 +597,20 @@ function Invoke-LeafSmbHttp {
                 if ($element.ValueKind -eq [Text.Json.JsonValueKind]::Object) {
                     $names = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                     foreach ($property in $element.EnumerateObject()) {
-                        if (-not $names.Add($property.Name) -or $property.Name -cnotin @('schemaVersion', 'Status', 'Nonce', 'Reason', 'ExactMemberDomainVerified', 'SystemVerified', 'SecondaryLogonRunning', 'RootAclRequests', 'PasswordReceivedByScript', 'FileContentsRead', 'ProfileEnumeration', 'AclWrites', 'ConfigurationWrites', 'ExactAdministratorVerified', 'AdminGroupInTokenVerified', 'PrivateDnsVerified', 'PrivateSmbVerified', 'RootAcl', 'SddlSha256', 'Owner', 'Group', 'DaclProtected', 'AceCount', 'Aces', 'RawSddlReturned', 'Class', 'Sha256', 'Type', 'PrincipalClass', 'PrincipalSha256', 'AccessMask', 'AceFlags')) { throw 'Rejected' }
+                        if (-not $names.Add($property.Name) -or $property.Name -cnotin @('schemaVersion', 'Status', 'Nonce', 'Reason', 'ExactMemberDomainVerified', 'SystemVerified', 'SecondaryLogonRunning', 'RootAclRequests', 'RootAclErrorCode', 'PasswordReceivedByScript', 'FileContentsRead', 'ProfileEnumeration', 'AclWrites', 'ConfigurationWrites', 'ExactAdministratorVerified', 'AdminGroupInTokenVerified', 'PrivateDnsVerified', 'PrivateSmbVerified', 'RootAcl', 'SddlSha256', 'Owner', 'Group', 'DaclProtected', 'AceCount', 'Aces', 'RawSddlReturned', 'Class', 'Sha256', 'Type', 'PrincipalClass', 'PrincipalSha256', 'AccessMask', 'AceFlags')) { throw 'Rejected' }
                         $pending.Push($property.Value)
                     }
                 } elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::Array) { foreach ($child in $element.EnumerateArray()) { $pending.Push($child) } }
                 elseif ($element.ValueKind -eq [Text.Json.JsonValueKind]::String) {
                     $value = $element.GetString()
-                    if ($value -cnotin $vocabulary -and $value -cne $Attempt.nonce -and $value -cnotmatch '^[A-F0-9]{64}$') { throw 'Rejected' }
+                    if ($value -cnotin $vocabulary -and $value -cne $Attempt.nonce -and $value -cnotmatch '^[A-F0-9]{64}$') { $diagnostic.Stage = 'VocabularyRejected'; throw 'Rejected' }
                 }
             }
+            $diagnostic.Stage = 'GuestContractRejected'
             $result.Guest = Read-LeafSmbGuestMarker $output $Attempt
             $result.Accepted = ($Attempt.kind -ceq 'Inspect' -and $result.Guest.Status -ceq 'Inspected') -or ($Attempt.kind -ceq 'Probe' -and $result.Guest.Status -ceq 'ProbeVerified')
             $result.Outcome = if ($result.Accepted) { 'GuestAccepted' } else { 'GuestNotAccepted' }
+            $diagnostic.Stage = if ($result.Accepted) { 'GuestAccepted' } else { 'GuestStopped' }
         } catch { $result.Guest = $null; $result.Accepted = $false; $result.Outcome = 'GuestNotAccepted' }
         return $result
     } catch { throw 'NativeArmTransportOrOwnershipStopped' }
@@ -710,6 +738,63 @@ function Read-LeafSmbSecondaryLogonRecovery {
     $Data.secondaryLogonRecovery = @{ originalPreviewSha256 = $hashes['private/avd/profile-smb-acl-preview.json']; serviceStartResultSha256 = $hashes[$servicePaths['start-result']] }
 }
 
+function Read-LeafSmbCaptureCanaryEvidence {
+    param($Data, $Selectors)
+    $closeout = Read-LeafSmbDocument $Data 'private/avd/profile-smb-acl-read-retry-closeout.json'
+    $old = Read-LeafSmbDocument $Data 'private/avd/profile-smb-acl-read-retry-preview.json'
+    $oldHash = $Data.files['private/avd/profile-smb-acl-read-retry-preview.json'].sha256
+    if ($closeout.owner -cne 'identity.profile-smb-root-acl.fresh-closeout' -or $closeout.status -cne 'ApprovedFreshAttemptConsumedRootAclNotAcceptedServiceRestored' -or $closeout.previewSha256 -cne $oldHash -or $closeout.protectedAttemptConsumed -ne $true -or $closeout.rootAclAccepted -ne $false -or $closeout.ownedManagedCommandsVerifiedAbsent -ne 2 -or $closeout.serviceRestoration.state -cne 'Stopped' -or $closeout.serviceRestoration.startupMode -cne 'Manual' -or $closeout.serviceRestoration.restoreRequired -ne $false) { throw 'ClosedRestoredReadRequiredBeforeCaptureCanary' }
+    if (-not (Test-LeafProfileEqual $old.vm $Data.original.vm) -or -not (Test-LeafProfileEqual $old.selectors $Selectors) -or $old.inputs['.env'] -cne $Data.files['.env'].sha256 -or $old.operatorSha256 -cnotmatch '^[A-F0-9]{64}$') { throw 'SameCaptureCanaryTargetRequired' }
+    foreach ($stem in @('probe-', '')) {
+        $relative = 'private/avd/profile-smb-acl-read-retry-' + $stem + 'removal.json'
+        $removal = Read-LeafSmbDocument $Data $relative
+        $intentPath = 'private/avd/profile-smb-acl-read-retry-' + $stem + 'intent.json'; $resultPath = 'private/avd/profile-smb-acl-read-retry-' + $stem + 'result.json'
+        Add-LeafSmbFrozen $Data $intentPath; Add-LeafSmbFrozen $Data $resultPath
+        if ($closeout.evidence[$relative] -cne $Data.files[$relative].sha256 -or $removal.previewSha256 -cne $oldHash -or $removal.httpStatus -ne 404 -or $removal.verifiedAbsent -ne $true -or $removal.intentSha256 -cne $Data.files[$intentPath].sha256 -or $removal.resultSha256 -cne $Data.files[$resultPath].sha256) { throw 'BothClosedCommandsRequiredBeforeCaptureCanary' }
+    }
+    $restorePath = 'private/avd/profile-smb-acl-read-retry-service-restore-result.json'
+    $restore = Read-LeafSmbDocument $Data $restorePath
+    if ($closeout.evidence[$restorePath] -cne $Data.files[$restorePath].sha256 -or $restore.result.status -cne 'Restored' -or $restore.result.serviceState -cne 'Stopped' -or $restore.result.startupMode -cne 'Manual' -or $restore.restoreRequired -ne $false) { throw 'OriginalServiceRestorationRequiredBeforeCaptureCanary' }
+    $Data.captureCanaryBinding = @{ previousCloseoutSha256 = $Data.files['private/avd/profile-smb-acl-read-retry-closeout.json'].sha256; previousPreviewSha256 = $oldHash; credentialReadsAllowed = 0; rootAclRequestsAllowed = 0 }
+    $Data.captureCanaryOperatorSha256 = $old.operatorSha256
+}
+
+function Read-LeafSmbCaptureRecoveryEvidence {
+    param($Data, $Selectors)
+    Read-LeafSmbCaptureCanaryEvidence $Data $Selectors
+    $documents = @{}; $hashes = @{}; $paths = Get-LeafSmbCaptureProofPaths
+    foreach ($alias in $paths.Keys) { $documents[$alias] = Read-LeafSmbDocument $Data $paths[$alias]; $hashes[$alias] = $Data.files[$paths[$alias]].sha256 }
+    Assert-LeafSmbCaptureProof $Data.original.vm $documents $hashes
+    if ($AccessDiagnostic) {
+        $accessPaths = Get-LeafSmbAccessProofPaths
+        foreach ($alias in $accessPaths.Keys) { $documents[$alias] = Read-LeafSmbDocument $Data $accessPaths[$alias]; $hashes[$alias] = $Data.files[$accessPaths[$alias]].sha256 }
+        Assert-LeafSmbAccessProof $Data.original.vm $documents $hashes
+    }
+    if ($NativeReadControl) {
+        $nativePaths = Get-LeafSmbNativeProofPaths
+        foreach ($alias in $nativePaths.Keys) { $documents[$alias] = Read-LeafSmbDocument $Data $nativePaths[$alias]; $hashes[$alias] = $Data.files[$nativePaths[$alias]].sha256 }
+        Assert-LeafSmbNativeProof $Data.original.vm $documents $hashes
+    }
+    $original = Read-LeafSmbDocument $Data 'private/avd/profile-smb-acl-preview.json'
+    $originalHash = $Data.files['private/avd/profile-smb-acl-preview.json'].sha256
+    $servicePaths = @{}; foreach ($name in @('preview', 'start-intent', 'start-result')) { $servicePaths[$name] = Get-LeafSmbServiceEvidencePath $name $false $true ([bool]$AccessDiagnostic) ([bool]$NativeReadControl) }
+    $plan = Read-LeafSmbDocument $Data $servicePaths.preview
+    $intent = Read-LeafSmbDocument $Data $servicePaths['start-intent']
+    $proof = Read-LeafSmbDocument $Data $servicePaths['start-result']
+    $binding = $plan.binding
+    Assert-LeafSmbServiceFields $binding @{ schemaVersion = 1; owner = 'identity.profile-smb-root-acl.secondary-service'; originalPreviewSha256 = $originalHash; sourceSha256 = $Data.files['identity/Set-ProfileSmbLogonService.ps1'].sha256; metadataSha256 = (Get-LeafSmbTextHash $original.attempts.Probe.metadataBase64); vmInstanceId = $Data.original.vm.vmInstanceId; nonce = $original.attempts.Probe.nonce; originalServiceState = 'Stopped'; originalStartupMode = 'Manual'; startupModeChanged = $false }
+    if ($binding.guestSourceSha256 -cnotmatch '^[A-F0-9]{64}$' -or $binding.targetSha256 -cne (Get-LeafProfileJsonHash ([ordered]@{ target = $original.target; vm = $original.vm }))) { throw 'ExactCaptureServiceTargetAndGuestRequired' }
+    Assert-LeafSmbServiceFields $intent $binding
+    Assert-LeafSmbServiceFields $intent @{ operation = 'Start'; previewSha256 = $Data.files[$servicePaths.preview].sha256; operatorApproved = $true; unknownOutcomeMustNotReplay = $true }
+    Assert-LeafSmbServiceFields $proof $binding
+    Assert-LeafSmbServiceFields $proof @{ operation = 'Start'; previewSha256 = $Data.files[$servicePaths.preview].sha256; intentSha256 = $Data.files[$servicePaths['start-intent']].sha256; restoreRequired = $true }
+    Assert-LeafSmbServiceFields $proof.result @{ status = 'Started'; nonce = $binding.nonce; exactMemberDomainVerified = $true; systemVerified = $true; serviceState = 'Running'; startupMode = 'Manual'; configurationWrites = 1; credentialsRead = $false }
+    if ($proof.result.serviceProcessSha256 -cnotmatch '^[A-F0-9]{64}$') { throw 'OwnedCaptureServiceProcessRequired' }
+    foreach ($relative in @('identity/Read-ProfileRootAclSmb.ps1', 'identity/Set-ProfileSmbLogonService.ps1', 'identity/profile-root-acl-smb.bicep')) { if ($plan.sources[$relative] -cne $Data.files[$relative].sha256) { throw 'SameFrozenCaptureReaderAndServiceRequired' } }
+    $Data.captureRecoveryBinding = @{ canaryPreviewSha256 = $hashes.CapturePreview; canaryResultSha256 = $hashes.CaptureResult; previousCloseoutSha256 = $hashes.CaptureClosed; serviceStartResultSha256 = $Data.files[$servicePaths['start-result']].sha256; credentialSubmissionLimit = 1; rootAclRequestLimit = 1 }
+    $Data.capturePreviousAttempts = @($documents.CapturePrevious.attempts.Probe.nonce, $documents.CapturePrevious.attempts.Inspect.nonce, $documents.CapturePreview.attempts.Probe.nonce, $documents.CapturePreview.attempts.Inspect.nonce)
+}
+
 function New-LeafSmbPreview {
     param($Data, $Selectors, $Retained)
     $original = $Data.original; $plan = $original.plan
@@ -726,7 +811,7 @@ function New-LeafSmbPreview {
     $inputs = [ordered]@{}; $sources = [ordered]@{}
     $ownPaths = @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock') | ForEach-Object { Get-LeafSmbEvidencePath $_ }
     foreach ($relative in $Data.files.Keys) {
-        if ($SecondaryLogonRecovery) { if ($relative -cin $ownPaths) { continue } }
+        if ($SecondaryLogonRecovery -or $CaptureCanary -or $CaptureRecovery) { if ($relative -cin $ownPaths) { continue } }
         elseif ($relative -clike 'private/avd/profile-smb-acl-*' -and $relative -cnotin @('private/avd/profile-smb-acl-domain-binding-result.json', 'private/avd/profile-smb-acl-domain-binding-intent.json')) { continue }
         if ($relative -ceq '.env' -or $relative.StartsWith('private/', [StringComparison]::Ordinal)) { $inputs[$relative] = $Data.files[$relative].sha256 }
         else { $sources[$relative] = $Data.files[$relative].sha256 }
@@ -752,7 +837,7 @@ function New-LeafSmbPreview {
         schemaVersion = 1; owner = 'identity.profile-smb-root-acl'; scope = 'OneExistingMemberOneReadOnlyShareRootAcl'
         target = @{ tenantId = $Selectors.TARGET_TENANT_ID; subscriptionId = $Selectors.TARGET_SUBSCRIPTION_ID }; vm = $original.vm
         memberBinding = @{ computerSha256 = $original.member.binding.computerSha256; domainSha256 = $original.member.binding.domainSha256 }
-        selectors = $Selectors; operatorSha256 = $(if ($Retained) { $Retained.operatorSha256 } elseif ($SecondaryLogonRecovery) { $Data.secondaryLogonOriginal.operatorSha256 } else { $null })
+        selectors = $Selectors; operatorSha256 = $(if ($Retained) { $Retained.operatorSha256 } elseif ($CaptureCanary -or $CaptureRecovery) { $Data.captureCanaryOperatorSha256 } elseif ($SecondaryLogonRecovery) { $Data.secondaryLogonOriginal.operatorSha256 } else { $null })
         inputs = $inputs; sources = $sources; templateSha256 = $Data.compiled.sha256; attempts = $attempts
         credentialSelector = 'TARGET_VM_ADMIN_PASSWORD_DPAPI'; rootAclRequestLimit = 1; aclWrites = 0; configurationWrites = 0
     }
@@ -767,6 +852,16 @@ function New-LeafSmbPreview {
         if (-not $Data.readRetry -or -not $Data.retryPreviousPreview) { throw 'ClosedApprovedReadRetryRequired' }
         foreach ($kind in @('Probe', 'Inspect')) { if ($attempts[$kind].nonce -cin @($Data.retryPreviousPreview.attempts.Probe.nonce, $Data.retryPreviousPreview.attempts.Inspect.nonce)) { throw 'FreshReadRetryNoncesRequired' } }
         $preview.readRetry = $Data.readRetry
+    }
+    if ($CaptureCanary) {
+        if (-not $Data.captureCanaryBinding) { throw 'ClosedCaptureCanaryBindingRequired' }
+        $preview.captureCanary = $Data.captureCanaryBinding
+        $preview.credentialSelector = 'None'; $preview.rootAclRequestLimit = 0
+    }
+    if ($CaptureRecovery) {
+        if (-not $Data.captureRecoveryBinding) { throw 'VerifiedOutputCaptureAndOwnedServiceRequired' }
+        foreach ($kind in @('Probe', 'Inspect')) { if ($attempts[$kind].nonce -cin $Data.capturePreviousAttempts) { throw 'FreshCaptureReadNoncesRequired' } }
+        $preview.captureRecovery = $Data.captureRecoveryBinding
     }
     return $preview
 }
@@ -796,7 +891,12 @@ function Assert-LeafSmbRetained {
         Assert-LeafAclHostKeys $Result @('schemaVersion', 'owner', 'previewSha256', 'intentSha256', 'nonce', 'terminal')
         Assert-LeafAclHostInteger $Result.schemaVersion 1
         if ($Result.owner -cne $Data.preview.owner -or $Result.previewSha256 -cne $Data.previewHash -or $Result.intentSha256 -cne (& $Data.io.Hash $Data $names.intent) -or $Result.nonce -cne $Attempt.nonce) { throw 'RetainedResultBindingRejected' }
-        Assert-LeafAclHostKeys $Result.terminal @('HttpStatus', 'Found', 'Owned', 'Terminal', 'ExecutionState', 'ExitCode', 'Accepted', 'Outcome', 'Guest')
+        $terminalKeys = @('HttpStatus', 'Found', 'Owned', 'Terminal', 'ExecutionState', 'ExitCode', 'Accepted', 'Outcome', 'Guest')
+        if ($Result.terminal.Contains('Diagnostic')) {
+            $terminalKeys += 'Diagnostic'; Assert-LeafSmbCaptureDiagnostic $Result.terminal.Diagnostic
+            if ($Result.terminal.Accepted -ne ($Result.terminal.Diagnostic.Stage -ceq 'GuestAccepted')) { throw 'CaptureDiagnosticCannotChangeAcceptance' }
+        }
+        Assert-LeafAclHostKeys $Result.terminal $terminalKeys
         foreach ($field in @('Found', 'Owned', 'Terminal')) { if ($Result.terminal[$field] -isnot [bool] -or -not $Result.terminal[$field]) { throw 'OwnedTerminalResultRequired' } }
         if ($Result.terminal.ExecutionState -cnotin @('Succeeded', 'Failed', 'TimedOut', 'Canceled') -or $Result.terminal.Accepted -isnot [bool] -or $Result.terminal.Outcome -cne $(if ($Result.terminal.Accepted) { 'GuestAccepted' } else { 'GuestNotAccepted' })) { throw 'FixedTerminalResultRequired' }
         if ($Result.terminal.Accepted) {
@@ -1082,6 +1182,15 @@ function Test-LeafSmbHttp {
         $state.fixture.arm = Copy-LeafProfileValue $baseline
         $reply = Invoke-LeafSmbHttp $state $attempt GET $null $send
         if (-not $reply.Accepted -or -not $reply.Owned -or -not $reply.Terminal -or (ConvertTo-Json -InputObject $reply -Depth 12 -Compress).Contains('NON_CREDENTIAL_PLACEHOLDER')) { throw 'FixtureNativeResponseProjectionFailed' }; $checks++
+        $plainOutput = $baseline.properties.instanceView.output; $wrapped = @()
+        for ($offset = 0; $offset -lt $plainOutput.Length; $offset += 256) { $wrapped += $plainOutput.Substring($offset, [Math]::Min(256, $plainOutput.Length - $offset)) }
+        $state.fixture.arm.properties.instanceView.output = $wrapped -join "`r`n"
+        $reply = Invoke-LeafSmbHttp $state $attempt GET $null $send
+        if (-not $reply.Accepted -or $reply.Guest.Nonce -cne $attempt.nonce) { throw 'FixtureExactConsoleWrapRejected' }; $checks++
+        $state.fixture.arm.properties.instanceView.output = $plainOutput.Substring(0, 255) + "`n" + $plainOutput.Substring(255)
+        $reply = Invoke-LeafSmbHttp $state $attempt GET $null $send
+        if ($reply.Accepted -or $null -ne $reply.Guest) { throw 'FixtureArbitraryLineJoiningAccepted' }; $checks++
+        $state.fixture.arm = Copy-LeafProfileValue $baseline
         if ($kind -ceq 'Probe') {
             $state.fixture.arm.properties.Remove('runAsUser')
             $reply = Invoke-LeafSmbHttp $state $attempt GET $null $send
@@ -1127,7 +1236,7 @@ function Test-LeafSmbHttp {
             $rejected = $false; try { $null = Invoke-LeafSmbHttp $state $attempt GET $null $send } catch { $rejected = $true }
             if (-not $rejected) { throw 'FixtureForeignNativeCommandAccepted' }; $checks++
         }
-        foreach ($case in @('Pending', 'Failed', 'Truncated', 'DuplicateMarker', 'RawField', 'RawSid', 'FalseFlag')) {
+        foreach ($case in @('Pending', 'Failed', 'Truncated', 'DuplicateMarker', 'RawField', 'RawSid', 'FalseFlag', 'Stderr', 'MissingOutput', 'EmptyOutput', 'TooLargeOutput', 'InvalidTiming')) {
             $state.fixture.arm = Copy-LeafProfileValue $baseline
             switch ($case) {
                 Pending { $state.fixture.arm.properties.instanceView.executionState = 'Running' }
@@ -1137,9 +1246,16 @@ function Test-LeafSmbHttp {
                 RawField { $modified = Copy-LeafProfileValue $guest; $modified.Unexpected = 'NON_CREDENTIAL_PLACEHOLDER'; $state.fixture.arm.properties.instanceView.output = $marker + (ConvertTo-Json -InputObject $modified -Depth 12 -Compress) }
                 RawSid { $state.fixture.arm.properties.instanceView.output = $marker + '{"RawSid":"S-1-5-21-1-2-3-1000"}' }
                 FalseFlag { $modified = Copy-LeafProfileValue $guest; $modified.ExactMemberDomainVerified = $false; $state.fixture.arm.properties.instanceView.output = $marker + (ConvertTo-Json -InputObject $modified -Depth 12 -Compress) }
+                Stderr { $state.fixture.arm.properties.instanceView.error = 'NON_CREDENTIAL_PLACEHOLDER' }
+                MissingOutput { $state.fixture.arm.properties.instanceView.Remove('output') }
+                EmptyOutput { $state.fixture.arm.properties.instanceView.output = '' }
+                TooLargeOutput { $state.fixture.arm.properties.instanceView.output = 'X' * 3601 }
+                InvalidTiming { $state.fixture.arm.properties.instanceView.endTime = '1999-12-31T23:59:59Z' }
             }
             $reply = Invoke-LeafSmbHttp $state $attempt GET $null $send
             if ($reply.Accepted -or ($case -ceq 'Pending' -and $reply.Terminal) -or (ConvertTo-Json -InputObject $reply -Depth 12 -Compress).Contains('NON_CREDENTIAL_PLACEHOLDER')) { throw 'FixtureUnsafeGuestOutputAccepted' }; $checks++
+            $expectedStage = @{ Stderr = 'StderrPresent'; MissingOutput = 'OutputMissing'; EmptyOutput = 'MarkerMismatch'; TooLargeOutput = 'OutputOverBudget'; InvalidTiming = 'TimingNotAccepted' }[$case]
+            if ($expectedStage) { Assert-LeafSmbCaptureDiagnostic $reply.Diagnostic; if ($reply.Diagnostic.Stage -cne $expectedStage -or $null -ne $reply.Guest) { throw 'FixtureCaptureGateLost' }; $checks++ }
         }
     }
     return $checks
@@ -1149,8 +1265,10 @@ function Test-LeafSmbGuestRuntime {
     param($Sources)
     $tokens = $errors = $null
     $ast = [Management.Automation.Language.Parser]::ParseInput($Sources.Inspect, [ref]$tokens, [ref]$errors)
-    $reads = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$acl' -and $node.Right.Extent.Text -clike 'Get-Acl *' }, $true))
-    if ($errors.Count -or $reads.Count -ne 1 -or $reads[0].Extent.Text -cne '$acl = Get-Acl -LiteralPath $shareRoot -ErrorAction Stop') { throw 'ExactSingleGuestGetAclRequired' }
+    $native = $Sources.Inspect.Contains('function GetSmbNativeRootAcl {')
+    $expectedRead = if ($native) { '$acl = GetSmbNativeRootAcl -Path $shareRoot' } else { '$acl = Get-Acl -LiteralPath $shareRoot -ErrorAction Stop' }
+    $reads = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$acl' -and $node.Right.Extent.Text -clike 'Get*RootAcl *' -or ($node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$acl' -and $node.Right.Extent.Text -clike 'Get-Acl *') }, $true))
+    if ($errors.Count -or $reads.Count -ne 1 -or $reads[0].Extent.Text -cne $expectedRead) { throw 'ExactSingleGuestGetAclRequired' }
     $fixture = $Sources.Projection + "`n" + @'
 $ErrorActionPreference = 'Stop'
 $script:syntheticAclReads = 0
@@ -1171,6 +1289,7 @@ $projection = ConvertTo-LeafProfileRootAclProjection $sddl 'S-1-5-21-1-2-3' $pil
 if ($script:syntheticAclReads -ne 1 -or $projection.AceCount -ne 3 -or $projection.Aces[2].PrincipalClass -cne 'ExactPilotGroup' -or (ConvertTo-Json -InputObject $projection -Depth 8 -Compress) -match 'S-1-5-21|O:BAG:') { throw 'FixtureProjectionFailed' }
 'LeafSmbGuestFixturePassed'
 '@
+    if ($native) { $fixture = $fixture.Replace('function Get-Acl {', 'function GetSmbNativeRootAcl {').Replace('[string]$LiteralPath', '[Alias("Path")][string]$LiteralPath').Replace(" -or `$ErrorAction -cne 'Stop'", '') }
     if ((& ([scriptblock]::Create($fixture))) -cne 'LeafSmbGuestFixturePassed') { throw 'SyntheticGetAclFixtureFailed' }
     $start = [Diagnostics.ProcessStartInfo]::new()
     $start.FileName = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/powershell.exe'
@@ -1207,12 +1326,18 @@ function Test-LeafSmbTransportAst {
 
 function Test-LeafSmbCore {
     param($Compiled, $Sources)
-    $FreshReadRetry = $false
+    $FreshReadRetry = $CaptureCanary = $CaptureRecovery = $AccessDiagnostic = $NativeReadControl = $false
     $checks = Test-LeafSmbReadRetryClosed
     & {
         $FreshReadRetry = $true
         foreach ($name in @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) {
             if ((Get-LeafSmbEvidencePath $name) -cne ('private/avd/profile-smb-acl-read-retry-' + $name + $(if ($name -ceq 'lock') { '.lock' } else { '.json' })) -or (Get-LeafSmbEvidencePath $name -Original) -cne ('private/avd/profile-smb-acl-' + $name + $(if ($name -ceq 'lock') { '.lock' } else { '.json' }))) { throw 'FixtureFreshReadNamespaceEscaped' }
+        }
+    }; $checks++
+    & {
+        $CaptureCanary = $true
+        foreach ($name in @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) {
+            if ((Get-LeafSmbEvidencePath $name) -cne ('private/avd/profile-smb-acl-capture-canary-' + $name + $(if ($name -ceq 'lock') { '.lock' } else { '.json' }))) { throw 'FixtureCaptureCanaryNamespaceEscaped' }
         }
     }; $checks++
     foreach ($enabled in @($false, $true)) {
@@ -1372,14 +1497,15 @@ function Test-LeafSmbCore {
     }
     $template = ConvertFrom-LeafAclHostJson $Compiled.text
     Assert-LeafSmbTemplate $template; $checks++
-    foreach ($case in @('PlainPassword', 'GuestPassword', 'BlobUri', 'NewVm', 'OutputSecret')) {
+    foreach ($case in @('PlainPassword', 'GuestPassword', 'BlobUri', 'NewVm', 'OutputSecret', 'InstanceViewOutput')) {
         $changed = Copy-LeafProfileValue $template
         switch ($case) {
             PlainPassword { $changed.parameters.runAsPassword.type = 'string' }
             GuestPassword { $changed.resources[0].properties.parameters += @{ name = 'Password'; value = 'NON_CREDENTIAL_PLACEHOLDER' } }
             BlobUri { $changed.resources[0].properties.outputBlobUri = 'NON_CREDENTIAL_PLACEHOLDER' }
             NewVm { $changed.resources[0].type = 'Microsoft.Compute/virtualMachines' }
-            OutputSecret { $changed.outputs.resultText.value = "[parameters('runAsPassword')]" }
+            OutputSecret { $changed.outputs = @{ resultText = @{ type = 'string'; value = "[parameters('runAsPassword')]" } } }
+            InstanceViewOutput { $changed.outputs = @{ resultText = @{ type = 'string'; value = "[reference('synthetic', '2024-07-01').instanceView.output]" } } }
         }
         $rejected = $false; try { Assert-LeafSmbTemplate $changed } catch { $rejected = $true }
         if (-not $rejected) { throw 'FixtureUnsafeTemplateAccepted' }; $checks++
@@ -1415,7 +1541,7 @@ function Test-LeafSmbCore {
     $tokens = $errors = $null
     foreach ($kind in @('Inspect', 'Probe')) {
         $ast = [Management.Automation.Language.Parser]::ParseInput($Sources[$kind], [ref]$tokens, [ref]$errors)
-        $reads = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -ceq 'Get-Acl' }, $true))
+        $reads = @($ast.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -cin @('Get-Acl', 'GetSmbNativeRootAcl') }, $true))
         if ($errors.Count -or $ast.ParamBlock.Parameters.Count -ne 1 -or $ast.ParamBlock.Parameters[0].Name.VariablePath.UserPath -cne 'MetadataBase64' -or $reads.Count -ne $(if ($kind -ceq 'Inspect') { 1 } else { 0 })) { throw 'FixtureGuestReadBoundaryFailed' }; $checks++
     }
     foreach ($relative in @('../foreign', 'private/../foreign', '.env/other', 'identity/test.ps1:stream')) {
@@ -1443,21 +1569,25 @@ function Test-LeafSmbCore {
 }
 
 try {
+    if ($CaptureRecovery -and ($CaptureCanary -or $SecondaryLogonRecovery -or $FreshReadRetry)) { throw 'SeparateVerifiedCaptureReadNamespaceRequired' }
+    if ($AccessDiagnostic -and -not $CaptureRecovery) { throw 'AccessDiagnosticRequiresVerifiedCapture' }
+    if ($NativeReadControl -and -not $AccessDiagnostic) { throw 'NativeReadRequiresClosedAccessDiagnostic' }
+    if ($CaptureCanary -and ($SecondaryLogonRecovery -or $FreshReadRetry -or $Mode -ceq 'Inspect')) { throw 'CaptureCanaryMustBeCredentialFreeProbeOnly' }
     if ($FreshReadRetry -and -not $SecondaryLogonRecovery) { throw 'FreshReadRequiresSecondaryLogonRecovery' }
     foreach ($library in @(
         @{ path = 'avd/Deploy-ProfileStorage.ps1'; names = @('Get-LeafProfileHash', 'Get-LeafProfileFileHash', 'Get-LeafProfileJsonHash', 'Copy-LeafProfileValue', 'Test-LeafProfileEqual', 'Invoke-LeafProfileProcess', 'Invoke-LeafProfileAzRead') },
         @{ path = 'identity/Deploy-ProfileAclAdministrators.ps1'; names = @('Assert-LeafAclHostKeys', 'Assert-LeafAclHostInteger', 'ConvertFrom-LeafAclHostJson', 'Assert-LeafAclHostAssignments', 'Assert-LeafAclHostRoleReadback', 'Get-LeafAclHostVmRoute') },
         @{ path = 'identity/dc/Configure-ProfileAclAdministrators.ps1'; names = @('Get-LeafAclAdminHash', 'Assert-LeafAclAdminGuid') },
         @{ path = 'nme/Test-ProfileRootAcl.ps1'; names = @('Get-LeafProfileRootAclWorkerSource') },
-        @{ path = 'identity/Inspect-ProfileRootAclSmb.ps1'; names = @('Get-LeafSmbRootAclSource') },
-        @{ path = 'identity/Set-ProfileSmbLogonService.ps1'; names = @('Get-LeafSmbServiceEvidencePath', 'Get-LeafSmbReadRetryInputs', 'Assert-LeafSmbServiceFields', 'Assert-LeafSmbReadRetryClosed', 'Test-LeafSmbReadRetryClosed') }
+        @{ path = 'identity/Inspect-ProfileRootAclSmb.ps1'; names = @('Get-LeafSmbRootAclSource', 'Get-LeafSmbNativeAclSource') },
+        @{ path = 'identity/Set-ProfileSmbLogonService.ps1'; names = @('Get-LeafSmbServiceEvidencePath', 'Get-LeafSmbReadRetryInputs', 'Assert-LeafSmbServiceFields', 'Assert-LeafSmbReadRetryClosed', 'Test-LeafSmbReadRetryClosed', 'Get-LeafSmbCaptureProofPaths', 'Assert-LeafSmbCaptureProof', 'Get-LeafSmbAccessProofPaths', 'Assert-LeafSmbAccessProof', 'Get-LeafSmbNativeProofPaths', 'Assert-LeafSmbNativeProof') }
     )) { . ([scriptblock]::Create(((Get-LeafSmbFunctions $library.path $library.names) -join "`n"))) }
     $data = @{ files = [ordered]@{}; client = $null }
     foreach ($relative in @($publicHashes.Keys) + @('identity/Read-ProfileRootAclSmb.ps1', 'identity/profile-root-acl-smb.bicep')) {
         Add-LeafSmbFrozen $data $relative
         if ($publicHashes.Contains($relative) -and $publicHashes[$relative] -cne $data.files[$relative].sha256) { throw 'ExecutingPublicSourceChanged' }
     }
-    $sources = Get-LeafSmbSources
+    $sources = Get-LeafSmbSources -UseNativeReadControl ([bool]$NativeReadControl)
     $runtime.Gate = 'LocalTemplate'
     $compiled = Get-LeafSmbCompiledTemplate
     if ($Mode -ceq 'CheckOnly') {
@@ -1491,6 +1621,8 @@ try {
     $saved = Read-LeafSmbDocument $data (Get-LeafSmbEvidencePath preview) -Optional
     if (-not $saved -and $Mode -cne 'Preview') { throw 'SeparateImmutablePreviewRequired' }
     $selectors = if ($Mode -ceq 'Preview') { Read-LeafSmbSelectors $data } else { $saved.selectors }
+    if ($CaptureCanary) { $runtime.Gate = 'ClosedCredentialFreeCaptureCanaryEvidence'; Read-LeafSmbCaptureCanaryEvidence $data $selectors }
+    if ($CaptureRecovery) { $runtime.Gate = 'VerifiedCaptureAndOwnedServiceEvidence'; Read-LeafSmbCaptureRecoveryEvidence $data $selectors }
     if ($SecondaryLogonRecovery) { $runtime.Gate = 'SecondaryLogonRecoveryEvidence'; Read-LeafSmbSecondaryLogonRecovery $data $selectors }
     $data.preview = New-LeafSmbPreview $data $selectors $saved
     if ($saved -and -not (Test-LeafProfileEqual $saved $data.preview)) { throw 'SealedSourceTargetRoleOrSidDrift' }
@@ -1510,9 +1642,11 @@ try {
     $output = [ordered]@{ Status = $outcome.Status; Kind = $outcome.Kind; PreviewSha256 = $data.previewHash; Accepted = $outcome.Accepted; CredentialReads = $runtime.CredentialReads; Submissions = $runtime.Submissions; Removals = $runtime.Removals; HttpRequests = $runtime.HttpRequests; AclWrites = 0; ConfigurationWrites = 0; FileContentsRead = $false; ProfileEnumeration = $false; RawErrorReturned = $false }
     if ($outcome.Kind -ceq 'Inspect') {
         $retained = & $data.io.Read $data result
+        if ($retained -and $retained.terminal.Contains('Diagnostic')) { $output.CaptureDiagnostic = $retained.terminal.Diagnostic }
         if ($retained -and $retained.terminal.Accepted) { $output.RootAcl = $retained.terminal.Guest.RootAcl }
         elseif ($retained -and $retained.terminal.Guest -and $retained.terminal.Guest.Status -ceq 'Stopped') {
             $output.FailureReason = $retained.terminal.Guest.Reason; $output.RootAclRequests = $retained.terminal.Guest.RootAclRequests
+            if ($retained.terminal.Guest.Contains('RootAclErrorCode')) { $output.RootAclErrorCode = $retained.terminal.Guest.RootAclErrorCode }
             foreach ($flag in @('ExactMemberDomainVerified', 'ExactAdministratorVerified', 'AdminGroupInTokenVerified', 'PrivateDnsVerified', 'PrivateSmbVerified')) { $output[$flag] = $retained.terminal.Guest[$flag] }
         }
     } elseif ($outcome.Kind -ceq 'Probe') {
