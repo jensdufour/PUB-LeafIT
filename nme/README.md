@@ -717,12 +717,73 @@ A supported portal-user resume can make an original certificate client's job GET
 The ignored `private/avd/desktop-images-plan.json`, `desktop-images-state.json`, `desktop-images-verification.json` and `desktop-gallery-verification.json` retain pinned inputs, owned job progress and evidence. Generation 2 uses `desktop-images-g2-plan.json`, `desktop-images-g2-state.json`, `desktop-images-g2-verification.json` and per-image `desktop-image-preparation-g2-*.json` without overwriting generation 1 or the shared foundation receipts. A target/definition binding and the same exclusive local lock guard cooperating runs. Unknown `CreatePending`, failed jobs and unowned objects stop rather than replay. Do not delete a journal to retry. The narrow `-ReconcileCatalogSource`, `-ReconcileMissingGallery` and generation-2 `-ReconcileSourceOnlyGallery` modes require `-Apply -ConfirmNerdioImageJobAbsence`, retained proof of that exact pre-job rejection, current VM/image absence and a fresh complete hidden-job review. Source-only gallery reconciliation accepts only the exact retained HTTP400 field conflict and preserves its original noncredential request; it cannot authorize another corrected/uncertain submission. These are recovery tools, not normal deployment switches. Keep rejection history and original target evidence.
 
 Before user access, select the minimum eligible licensing route independently of held inventory: **Microsoft 365 Business Premium (AVD access rights, Microsoft 365 Apps shared-computer activation rights)** is the Business-family route for eligible commercial users within its 300-user limit and qualifying OS requirements; **Microsoft 365 E3 (Windows Enterprise E3, Microsoft 365 Apps for enterprise)** is an Enterprise-family alternative, not a universal minimum. Verify the selected Office edition, service-plan provisioning, assigned user rights and activation separately; a subscription inventory is not user licensing proof. NMe entitlement and Azure consumption are separate. Other eligible standalone, frontline and education routes need their own feature/population review. Sources checked 2026-10-19: [AVD licensing](https://learn.microsoft.com/azure/virtual-desktop/licensing), [shared computer activation](https://learn.microsoft.com/microsoft-365-apps/licensing-activation/overview-shared-computer-activation), [Nerdio image creation](https://nmehelp.getnerdio.com/hc/en-us/articles/48898864381453), and [private galleries](https://learn.microsoft.com/azure/virtual-machines/create-gallery).
+## App Service Restart
+
+[Restart-AppService.ps1](Restart-AppService.ps1) restarts only the exact installed NMe App Service in the retained, verified target context. Preview is read-only; restart requires `-OperatorApproved` and records an immutable attempt before the native request. It never changes app settings, tags, hosting, networking, slots or job inputs, and does not resubmit NMe jobs.
+
+```powershell
+& ./nme/Restart-AppService.ps1 -CheckOnly
+& ./nme/Restart-AppService.ps1 -Mode Preview
+& ./nme/Restart-AppService.ps1 -Mode Restart -OperatorApproved
+& ./nme/Restart-AppService.ps1 -Mode Verify
+```
+
+`Verify` checks the original source/target bindings and normal-TLS HTTPS response headers without returning credentials or response bodies. A successful response or expected Microsoft sign-in redirect proves the portal responds, not that the user is authenticated or every background job succeeded. Temporary startup responses remain pending; repeat verification, not the restart. A later separately approved restart requires a distinct `-AttemptId`; do not use that to bypass an unresolved earlier attempt.
+
+## Profile AD Metadata Repair
+
+[Repair-ProfileNetbios.ps1](Repair-ProfileNetbios.ps1) is a preview-first NMe Azure Runbook that corrects only the existing Azure Files AD NetBIOS metadata. It preserves the DC/domain name, storage computer identity, default share permission, account/share settings and role baseline. It never rejoins the account, retrieves storage keys/SAS, or changes ACLs, ownership, networking, capacity or schedules. The runbook consumes NMe's inherited inputs and authentication; it does not sign in.
+
+The local adapters use [ProfileNetbiosApi.ps1](ProfileNetbiosApi.ps1) and an already configured, source/target-verified certificate REST client. Keep the client ID/thumbprint in `TARGET_NME_API_CLIENT_ID` and `TARGET_NME_API_CERTIFICATE_THUMBPRINT`, with reviewed existing-client metadata in ignored `private/nme/rest-api-client.json`. They do not create a client, grant permissions or bootstrap a new tenant.
+
+```powershell
+& ./nme/ProfileNetbiosApi.ps1 -CheckOnly
+& ./nme/Repair-ProfileNetbios.ps1 -CheckOnly
+& ./nme/Register-ProfileNetbiosRepair.ps1 -CheckOnly
+& ./nme/Invoke-ProfileNetbiosRepair.ps1 -CheckOnly
+& ./nme/Read-ProfileNetbiosResult.ps1 -CheckOnly
+```
+
+1. Use [Register-ProfileNetbiosRepair.ps1](Register-ProfileNetbiosRepair.ps1) for a local unassigned-definition preview, then explicit `-Register -OperatorApproved`. Independently verify the registered source and terminal registration job before execution. Fresh previews do not require a prior failed-save record; recovery modes require their exact immutable history.
+2. Bind fresh private DC/domain/storage-computer SID and CIFS-SPN proof plus the exact one-field metadata proposal. Preserve all original evidence. [Invoke-ProfileNetbiosRepair.ps1](Invoke-ProfileNetbiosRepair.ps1) `-Mode Prepare` records only the reviewed runtime bindings locally.
+3. Run one explicit `-Mode Preview -OperatorApproved`, then use `-Mode Readback` and [Read-ProfileNetbiosResult.ps1](Read-ProfileNetbiosResult.ps1) to verify the existing job and its input-digest-matched fixed result. Raw task output stays inside Azure through the existing private worker transport.
+4. Only an accepted Preview can authorize `-Mode Apply -OperatorApproved`. Verify the sole field change and complete preserved baseline independently; check a no-change repeat separately. Pending or uncertain submissions never replay. A source update is a separate pre-execution operation, not permission to run altered code.
+
+NMe must have working Azure Runbooks and its policy-eligible management dependencies. Expired/nonrenewable governance windows, authentication failures and DLP prohibitions remain blockers; operator consent does not reset them. This implements metadata correction, not SMB/NTFS isolation, user-profile persistence, data recovery or clean-tenant acceptance.
+
+## Private SMB Logon Diagnostics
+
+[Test-ExistingWindowsAccess.ps1](../identity/Test-ExistingWindowsAccess.ps1) reads the exact original member, private NIC/subnet, reviewed Bastion source/port rules and their priority relative to the management deny. It makes no rule, journal, guest, credential or sign-in change. A saved Open receipt is not proof that its live rules remain present; inspect current state before a native Windows connection, preserve unrelated concurrent changes, and close temporary access if direct authentication cannot be completed.
+
+```powershell
+& ./identity/Test-ExistingWindowsAccess.ps1 -CheckOnly
+& ./identity/Test-ExistingWindowsAccess.ps1
+```
+
+[Test-ProfileSmbClient.ps1](../identity/Test-ProfileSmbClient.ps1) provides one-use, read-only metadata checks on the already running original identity member. It returns bounded SMB event/status fields and, when selected, existing logon-audit metadata filtered inside the guest to the reviewed administrator SID hash. It never returns raw logs, usernames, tickets or passwords; creates no new SMB connection or logon; and changes no client, service, ACL or ownership setting. Each successor requires its completed prior evidence and keeps old intents immutable.
+
+```powershell
+& ./identity/Test-ProfileSmbClient.ps1 -CheckOnly
+& ./identity/Test-ProfileSmbClient.ps1
+```
+
+Successful SID/group-token, DNS and TCP checks do not prove outbound Kerberos/SMB credentials. Microsoft documents that [LogonUser network-logon tokens](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-logonuserw) do not cache credentials and cannot access other protected network resources after conversion to a process token. Verify the exact account's logon type before repeating a root-ACL read. A network-capable interactive or batch session is a separate execution/credential boundary; do not compensate with broader permissions, weaker SMB security, ticket dumps, password-script arguments or another consumed `runAsUser` replay.
+
+To import a known existing administrator password locally, run the following in PowerShell 7.6 on Windows. Enter the configured AD administrator's short username and password directly into its masked terminal prompts, never in chat or command arguments:
+
+```powershell
+& ./identity/Initialize-PrivateInputs.ps1 -ImportVmAdministrator -Apply
+```
+
+The initializer protects the password with current-user Windows DPAPI in ignored `.env`; it does not persist plaintext, print credentials, retarget another account, or change any AD/Azure password. The existing minimum 16-character input contract still applies. Unchanged credentials preserve the original ciphertext and file bytes. A changed local password field invalidates source-bound input fingerprints, so revalidate dependent plans before using it. Protected inputs are usable only in the same Windows-user/device context; they are not portable secrets or a remote sign-in by themselves.
 
 ## Storage Authentication Compatibility
 
 The pinned vendor template creates SAS/key-based data-protection and locks-storage configuration. Private endpoints restrict network access; they do not replace that authentication. If effective governance sets storage `allowSharedKeyAccess=false`, the application can return HTTP 500 with `KeyBasedAuthenticationNotPermitted` even when every private endpoint is approved. `-Verify` reports the actual storage setting; inspect minimized application-exception evidence privately rather than opening backends or repeatedly redeploying.
 
 The reviewed vendor hardening references do not establish a keyless replacement for this path. Do not invent application settings, rewrite vendor secrets, or weaken policy as an automatic fix. An exception and authentication-setting change require explicit approval, documented scope/expiry, versioned automation, fresh verification, and no automatic renewal. Without approval or a verified supported keyless path, leave the control intact and mark application initialization blocked, not completed. NMe Azure resources can incur charges while application setup is blocked.
+
+Where the reviewed governance record explicitly permits brief reapplication before daily removal, `-BriefReapplication` provides one separately approved, DataProtection-only repair. It requires the original inputs, preserves the original approval/expiry, journals intent before the tag and one-property management update, and blocks another nonconverged reapplication. It does not grant a new full window, configure recurring retagging, retrieve keys/SAS, add cost exclusions, or include profile storage. Preview first, add `-Apply` only for the approved repair, and verify a zero-write `NoChange` repeat. Unknown submissions remain blocked.
 
 [Set-StorageCompatibility.ps1](Set-StorageCompatibility.ps1) implements that separately approved, storage-only compatibility change:
 

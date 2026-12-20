@@ -102,7 +102,7 @@ if ($CheckOnly) {
 
 if (($Mode -cin @('UpdateSource', 'Preview', 'Apply') -and -not $OperatorApproved) -or ($OperatorApproved -and $Mode -cnotin @('UpdateSource', 'Preview', 'Apply'))) { throw 'ExplicitNmeExecutionApprovalRequired' }
 . (Join-Path $repo 'identity/Target.ps1')
-. (Join-Path $repo 'nme/RestApi.ps1')
+. (Join-Path $repo 'nme/ProfileNetbiosApi.ps1')
 $settings = Read-LeafPrivateTarget $repo
 Assert-LeafTargetContext $settings (Get-AzContext)
 $proofRelative = if ($Mode -ceq 'UpdateSource') { 'private/avd/profile-nme-netbios-stored-source-verification.json' } else { 'private/avd/profile-nme-netbios-stored-source-bindings-verification.json' }

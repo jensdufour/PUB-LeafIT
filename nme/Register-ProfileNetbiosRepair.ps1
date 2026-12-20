@@ -112,7 +112,7 @@ if ($CheckOnly) {
 
 if (($Register -and $Readback) -or ($RefreshPreview -and ($Register -or $Readback -or $OperatorApproved)) -or ($OperatorApproved -and -not $Register) -or ($Register -and -not $OperatorApproved)) { throw 'OneExplicitRegistrationOperationRequired' }
 . (Join-Path $repo 'identity/Target.ps1')
-. (Join-Path $repo 'nme/RestApi.ps1')
+. (Join-Path $repo 'nme/ProfileNetbiosApi.ps1')
 $settings = Read-LeafPrivateTarget $repo
 Assert-LeafTargetContext $settings (Get-AzContext)
 foreach ($path in @('.env', ($prefix + '-preview.json'), ($prefix + '-intent.json'), ($prefix + '-result.json'))) {
@@ -127,7 +127,7 @@ $writer = @($journalAst.EndBlock.Statements | Where-Object { $_ -is [Management.
 if ($syntax.Count -or $writer.Count -ne 1) { throw 'ExistingAtomicJournalWriterRequired' }
 . ([scriptblock]::Create($writer[0].Extent.Text))
 $definition = New-LeafNetbiosActionDefinition ([IO.File]::ReadAllText($sourcePath))
-$binding = [ordered]@{ sourceSha256 = Get-LeafNetbiosTextHash $definition.script; registrationSourceSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash; restSourceSha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'nme/RestApi.ps1')).Hash; privateInputsSha256 = (Get-FileHash -LiteralPath (Join-Path $repo '.env')).Hash; targetSha256 = Get-LeafNetbiosTextHash ($settings.TARGET_TENANT_ID + "`n" + $settings.TARGET_SUBSCRIPTION_ID) }
+$binding = [ordered]@{ sourceSha256 = Get-LeafNetbiosTextHash $definition.script; registrationSourceSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash; restSourceSha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'nme/ProfileNetbiosApi.ps1')).Hash; privateInputsSha256 = (Get-FileHash -LiteralPath (Join-Path $repo '.env')).Hash; targetSha256 = Get-LeafNetbiosTextHash ($settings.TARGET_TENANT_ID + "`n" + $settings.TARGET_SUBSCRIPTION_ID) }
 if ($PreTransportRecovery) {
     $oldIntentPath = Join-Path $repo ($originalPrefix + '-intent.json')
     $oldPreviewPath = Join-Path $repo ($originalPrefix + '-preview.json')

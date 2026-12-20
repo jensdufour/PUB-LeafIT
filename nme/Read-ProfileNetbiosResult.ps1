@@ -170,7 +170,7 @@ if ($CheckOnly) {
 }
 
 . (Join-Path $repo 'identity/Target.ps1')
-. (Join-Path $repo 'nme/RestApi.ps1')
+. (Join-Path $repo 'nme/ProfileNetbiosApi.ps1')
 . (Join-Path $repo 'nme/PrivateWorker.ps1')
 if ($Operation -ceq 'Baseline' -and $WorkerHealth) { throw 'BaselineAndWorkerHealthAreSeparate' }
 $settings = Read-LeafPrivateTarget $repo
