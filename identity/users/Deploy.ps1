@@ -29,8 +29,12 @@ function Get-LeafPilotAcceptanceMode {
 }
 
 function Resolve-LeafUserPlan {
-    param([object[]]$Users, [object[]]$Mailboxes, [object[]]$Recipients, [string[]]$Aliases, [string]$InitialDomain, [string]$Domain, [string]$CompanyName)
+    param([object[]]$Users, [object[]]$Mailboxes, [object[]]$Recipients, [string[]]$Aliases, [string]$InitialDomain, [string]$Domain, [string]$CompanyName, [string[]]$AdOwnedAliases = @())
     $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $adOwnedKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($ownedAlias in $AdOwnedAliases) {
+        if ($ownedAlias -notmatch '^[A-Za-z][A-Za-z0-9._-]{0,63}$' -or $ownedAlias -notin $Aliases -or -not $adOwnedKeys.Add($ownedAlias)) { throw 'AD-owned aliases must be unique members of the reviewed naming catalog.' }
+    }
     $admin = @($Users | Where-Object { $_.displayName -match '(?i)^microsoft[ _-]*(?:365[ _-]*)?admin(?:istrator)?$' })
     if ($admin.Count -ne 1 -or -not $admin[0].userPrincipalName.EndsWith('@' + $InitialDomain, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Resolve exactly one protected Microsoft admin on the initial domain before planning user changes.'
@@ -41,7 +45,8 @@ function Resolve-LeafUserPlan {
         $matches = @($Users | Where-Object { $_.userPrincipalName -ieq ($alias + '@' + $InitialDomain) -or $_.userPrincipalName -ieq ($alias + '@' + $Domain) })
         if ($matches.Count -ne 1) { throw 'A managed user is missing or ambiguous. Bootstrap the reviewed persona before retrying; no user is created implicitly.' }
         $user = $matches[0]
-        if ($user.id -eq $admin[0].id -or $user.userType -ne 'Member' -or -not $user.accountEnabled -or $user.onPremisesSyncEnabled -or @($user.assignedLicenses).Count -eq 0) {
+        $adOwned = $adOwnedKeys.Contains($alias)
+        if ($user.id -eq $admin[0].id -or $user.userType -ne 'Member' -or -not $user.accountEnabled -or ($user.onPremisesSyncEnabled -and -not $adOwned) -or @($user.assignedLicenses).Count -eq 0) {
             throw 'A managed alias resolves to a protected, disabled, synchronized, guest, or unlicensed account.'
         }
         $matchedMailboxes = @($Mailboxes | Where-Object { $_.ExternalDirectoryObjectId -eq $user.id })
@@ -50,7 +55,7 @@ function Resolve-LeafUserPlan {
         if (-not $mailbox.PSObject.Properties['IsDirSynced'] -or -not $mailbox.PSObject.Properties['EmailAddressPolicyEnabled'] -or $null -eq $mailbox.IsDirSynced -or $null -eq $mailbox.EmailAddressPolicyEnabled) {
             throw 'Mailbox synchronization ownership or address-policy status is unknown; no user plan can be inferred.'
         }
-        if ($mailbox.RecipientTypeDetails -ne 'UserMailbox' -or $mailbox.IsDirSynced -or $mailbox.EmailAddressPolicyEnabled) {
+        if ($mailbox.RecipientTypeDetails -ne 'UserMailbox' -or ($mailbox.IsDirSynced -and -not $adOwned) -or $mailbox.EmailAddressPolicyEnabled) {
             throw 'A managed mailbox is not a cloud-owned user mailbox with manually managed email addresses.'
         }
         $address = $alias + '@' + $Domain
@@ -61,8 +66,11 @@ function Resolve-LeafUserPlan {
         $patch = @{}
         if ($user.userPrincipalName -ine $address) { $patch.userPrincipalName = $address }
         if ($user.companyName -cne $CompanyName) { $patch.companyName = $CompanyName }
+        $mailAction = if ([string]$mailbox.PrimarySmtpAddress -ieq $address) { 'NoChange' } else { 'WouldUpdate' }
+        if ($adOwned -and ($patch.Count -gt 0 -or $mailAction -ne 'NoChange')) { throw 'An AD-owned alias has naming drift; review its AD and recipient owners instead of applying cloud naming changes.' }
         $rows.Add([pscustomobject]@{
             Key = $alias
+            AdOwnedReadOnly = $adOwned
             UserId = [string]$user.id
             BeforeUpn = [string]$user.userPrincipalName
             BeforeCompanyName = [string]$user.companyName
@@ -72,7 +80,7 @@ function Resolve-LeafUserPlan {
             BeforeAddresses = @($mailbox.EmailAddresses | ForEach-Object { $_.ToString() })
             DesiredAddress = $address
             GraphPatch = $patch
-            MailAction = if ([string]$mailbox.PrimarySmtpAddress -ieq $address) { 'NoChange' } else { 'WouldUpdate' }
+            MailAction = $mailAction
         })
     }
     return [pscustomobject]@{ Users = $rows.ToArray(); ProtectedAdmin = $admin[0] }
@@ -106,8 +114,32 @@ if ($CheckOnly) {
     $mailboxes[0].PrimarySmtpAddress = 'employee@example.com'
     $repeat = Resolve-LeafUserPlan $users $mailboxes $mailboxes @('employee') 'seed.example.com' 'example.com' 'LeafIT'
     if ($repeat.Users[0].GraphPatch.Count -ne 0 -or $repeat.Users[0].MailAction -ne 'NoChange') { throw 'A matching user must be a no-op.' }
-    foreach ($kind in @('Synced', 'ResourceMailbox', 'UnknownMailboxOwnership', 'Collision', 'ProtectedAdmin', 'MissingUser')) {
+    foreach ($synced in @($false, $true)) {
+        $users[0].onPremisesSyncEnabled = $synced
+        $mailboxes[0].IsDirSynced = $synced
+        $ownedPlan = Resolve-LeafUserPlan $users $mailboxes $mailboxes @('employee') 'seed.example.com' 'example.com' 'LeafIT' -AdOwnedAliases @('employee')
+        if (-not $ownedPlan.Users[0].AdOwnedReadOnly -or $ownedPlan.Users[0].GraphPatch.Count -ne 0 -or $ownedPlan.Users[0].MailAction -ne 'NoChange') { throw 'Declared AD-owned aliases must remain read-only before and after synchronization.' }
+        foreach ($drift in @('Upn', 'Company', 'PrimarySmtp')) {
+            $driftUsers = $users | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            $driftMailboxes = $mailboxes | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+            if ($drift -eq 'Upn') { $driftUsers[0].userPrincipalName = 'employee@seed.example.com' }
+            if ($drift -eq 'Company') { $driftUsers[0].companyName = 'Different' }
+            if ($drift -eq 'PrimarySmtp') { $driftMailboxes[0].PrimarySmtpAddress = 'employee@seed.example.com' }
+            $rejected = $false
+            try { $null = Resolve-LeafUserPlan $driftUsers $driftMailboxes $driftMailboxes @('employee') 'seed.example.com' 'example.com' 'LeafIT' -AdOwnedAliases @('employee') } catch { $rejected = $true }
+            if (-not $rejected) { throw 'Naming drift for an AD-owned alias produced a cloud write plan.' }
+        }
+    }
+    $users[0].onPremisesSyncEnabled = $false
+    $mailboxes[0].IsDirSynced = $false
+    foreach ($invalidOwnedAliases in @(@('employee', 'EMPLOYEE'), @('missing'))) {
+        $rejected = $false
+        try { $null = Resolve-LeafUserPlan $users $mailboxes $mailboxes @('employee') 'seed.example.com' 'example.com' 'LeafIT' -AdOwnedAliases $invalidOwnedAliases } catch { $rejected = $true }
+        if (-not $rejected) { throw 'An undeclared or duplicate AD-owned alias was accepted.' }
+    }
+    foreach ($kind in @('Synced', 'SyncedMailbox', 'ResourceMailbox', 'UnknownMailboxOwnership', 'Collision', 'ProtectedAdmin', 'MissingUser')) {
         $users[0].onPremisesSyncEnabled = $kind -eq 'Synced'
+        $mailboxes[0].IsDirSynced = $kind -eq 'SyncedMailbox'
         $mailboxes[0].RecipientTypeDetails = if ($kind -eq 'ResourceMailbox') { 'RoomMailbox' } else { 'UserMailbox' }
         $mailboxes[0].EmailAddressPolicyEnabled = if ($kind -eq 'UnknownMailboxOwnership') { $null } else { $false }
         $recipients = @($mailboxes)
@@ -126,7 +158,8 @@ if ($CheckOnly) {
         try { $null = Get-LeafPilotAcceptanceMode $case.Validated $case.RiskAccepted } catch { $rejected = $true }
         if (-not $rejected) { throw 'Missing or contradictory pilot acknowledgement was accepted.' }
     }
-    [pscustomobject]@{ OfflineChecksPassed = $true; ManagedLogicalAliases = $unique.Count; OldAliasesPreserved = $true; PilotRequiredBeforeBulk = $true; TenantAccess = $false }
+    if (@($definition.adOwnedAliases).Count -ne 2 -or @($definition.adOwnedAliases | Where-Object { $_ -notin @('BabakS', 'AndreL') }).Count -or $definition.pilotAlias -in @($definition.adOwnedAliases)) { throw 'The two AD-owned personas must remain separate from the cloud naming pilot.' }
+    [pscustomobject]@{ OfflineChecksPassed = $true; ManagedLogicalAliases = $unique.Count; OldAliasesPreserved = $true; PilotRequiredBeforeBulk = $true; AdOwnedAliasesReadOnlyBeforeAndAfterSync = $true; AdOwnedNamingDriftRejected = $true; TenantAccess = $false }
     return
 }
 
@@ -151,7 +184,7 @@ try {
     $rolesBefore = @(Get-LeafTargetGraphCollection -Settings $settings -Path '/v1.0/roleManagement/directory/roleAssignments?$select=id,principalId,roleDefinitionId,directoryScopeId&$top=999')
     $mailboxes = @(Get-EXOMailbox -ResultSize Unlimited -Properties EmailAddresses, IsDirSynced, EmailAddressPolicyEnabled -ErrorAction Stop)
     $recipients = @(Get-EXORecipient -ResultSize Unlimited -Properties EmailAddresses -ErrorAction Stop)
-    $plan = Resolve-LeafUserPlan $users $mailboxes $recipients $definition.managedAliases $initial[0].id $settings.TARGET_DNS_ZONE_NAME $brand.name
+    $plan = Resolve-LeafUserPlan $users $mailboxes $recipients $definition.managedAliases $initial[0].id $settings.TARGET_DNS_ZONE_NAME $brand.name -AdOwnedAliases @($definition.adOwnedAliases)
     $selected = if ($Batch -eq 'Pilot') { @($plan.Users | Where-Object Key -eq $definition.pilotAlias) } else { @($plan.Users) }
     $pilot = @($plan.Users | Where-Object Key -eq $definition.pilotAlias)
     if ($pilot.Count -ne 1 -or @($rolesBefore | Where-Object principalId -eq $pilot[0].UserId).Count -gt 0) { throw 'The defined pilot must be a uniquely resolved, non-privileged user.' }
@@ -179,6 +212,7 @@ try {
     foreach ($row in $selected) {
         $report.PendingKey = $row.Key
         Assert-LeafTargetContext $settings (Get-AzContext)
+        if ($row.AdOwnedReadOnly -and ($row.GraphPatch.Count -gt 0 -or $row.MailAction -ne 'NoChange')) { throw 'A declared AD-owned alias cannot enter a cloud naming write path.' }
         if ($row.MailAction -ne 'NoChange') {
             $latestMailbox = @(Get-EXOMailbox -ExternalDirectoryObjectId $row.UserId -Properties EmailAddresses -ErrorAction Stop)
             if ($latestMailbox.Count -ne 1 -or [string]$latestMailbox[0].PrimarySmtpAddress -ine $row.BeforePrimarySmtp -or @(Compare-Object @($row.BeforeAddresses | Sort-Object -CaseSensitive) @($latestMailbox[0].EmailAddresses | ForEach-Object { $_.ToString() } | Sort-Object -CaseSensitive) -CaseSensitive).Count -ne 0) {

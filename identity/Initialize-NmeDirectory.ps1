@@ -72,7 +72,7 @@ if ($CheckOnly) {
 
 $target = Read-LeafPrivateTarget $repo
 $envPath = Join-Path $repo '.env'
-$inputNames = @('TARGET_LOCATION', 'TARGET_REGION_CODE', 'TARGET_INSTANCE', 'TARGET_AD_DOMAIN_NAME', 'TARGET_AD_SUBNET_PREFIX', 'TARGET_VNET_ADDRESS_PREFIX', 'TARGET_DC1_PRIVATE_IP', 'TARGET_DC2_PRIVATE_IP', 'TARGET_NME_WORKLOAD_SUBNET_PREFIX', 'TARGET_NME_JOIN_ACCOUNT_SAM', 'TARGET_NME_JOIN_ACCOUNT_UPN', 'TARGET_NME_JOIN_COMPUTER_OU_NAME', 'TARGET_NME_JOIN_COMPUTER_OU_DN', 'TARGET_NME_JOIN_PASSWORD_DPAPI')
+$inputNames = @('TARGET_LOCATION', 'TARGET_REGION_CODE', 'TARGET_INSTANCE', 'TARGET_AD_DOMAIN_NAME', 'TARGET_AD_SUBNET_PREFIX', 'TARGET_VNET_ADDRESS_PREFIX', 'TARGET_DC1_PRIVATE_IP', 'TARGET_DC2_PRIVATE_IP', 'TARGET_NME_WORKLOAD_SUBNET_PREFIX', 'TARGET_NME_JOIN_ACCOUNT_SAM', 'TARGET_NME_JOIN_ACCOUNT_UPN', 'TARGET_NME_JOIN_COMPUTER_OU_NAME', 'TARGET_NME_JOIN_COMPUTER_OU_DN', 'TARGET_NME_JOIN_PASSWORD_DPAPI', 'TARGET_CONNECT_SETUP_RDP_PRIVATE_IP')
 $inputs = @{}
 foreach ($line in [IO.File]::ReadAllLines($envPath)) {
     $entry = [regex]::Match($line, '^\s*(?<key>TARGET_[A-Z0-9_]+)\s*=\s*(?<value>.*)$')
@@ -108,6 +108,10 @@ if ($networkResponse.StatusCode -ne 200) { throw 'The repository-owned AD VNet d
 $network = ConvertFrom-Json -InputObject $networkResponse.Content -AsHashtable -Depth 50
 $dns = @($network.properties.dhcpOptions.dnsServers)
 $privateIps = @($inputs.TARGET_DC1_PRIVATE_IP, $inputs.TARGET_DC2_PRIVATE_IP)
+if ($inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP) {
+    $rdpAddress = [Net.IPAddress]::None
+    if (-not [Net.IPAddress]::TryParse($inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP, [ref]$rdpAddress) -or $rdpAddress.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or $rdpAddress.ToString() -cne $inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP -or $inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP -in $privateIps -or -not ([Net.IPNetwork]::Parse($inputs.TARGET_AD_SUBNET_PREFIX)).Contains($rdpAddress)) { throw 'The optional setup-RDP destination must be an exact non-DC private host in the reviewed identity subnet.' }
+}
 if ($network.location -ne $inputs.TARGET_LOCATION -or $network.tags.workload -ne 'identity' -or $network.tags.'managed-by' -ne 'bicep' -or @($network.properties.addressSpace.addressPrefixes).Count -ne 1 -or $network.properties.addressSpace.addressPrefixes[0] -ne $inputs.TARGET_VNET_ADDRESS_PREFIX -or $dns.Count -ne 2 -or (Compare-Object $dns $privateIps)) { throw 'The existing AD VNet ownership, address space, or dual-DC DNS differs from private inputs.' }
 if (@($network.properties.subnets | Where-Object { $_.name -notin @('snet-adds', 'snet-avd') }).Count) { throw 'The identity VNet contains another subnet; its definition must be preserved before this change.' }
 $adSubnet = @($network.properties.subnets | Where-Object name -eq 'snet-adds')
@@ -143,6 +147,7 @@ $networkTemplate = Join-Path $privateRoot 'network.json'
 & az bicep build --file (Join-Path $PSScriptRoot 'network/resources.bicep') --outfile $networkTemplate
 if ($LASTEXITCODE -ne 0) { throw 'The network-only definition did not compile.' }
 $parameters = @{ location = $inputs.TARGET_LOCATION; namePrefix = $namePrefix; addressPrefix = $inputs.TARGET_VNET_ADDRESS_PREFIX; subnetPrefix = $inputs.TARGET_AD_SUBNET_PREFIX; workloadSubnetPrefix = $workloadPrefix; privateIps = $privateIps; dnsStage = 'Both'; tags = $network.tags; manageEgress = $false }
+$parameters.connectSetupRdpPrivateIp = if ($inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP) { $inputs.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP } else { '' }
 $preview = Get-AzResourceGroupDeploymentWhatIfResult -ResourceGroupName $groupName -TemplateFile $networkTemplate -TemplateParameterObject $parameters -ResultFormat FullResourcePayloads -DefaultProfile $context
 [IO.File]::WriteAllText((Join-Path $privateRoot 'network-what-if.json'), ($preview | ConvertTo-Json -Depth 80), [Text.UTF8Encoding]::new($false))
 if ($preview.Status -ne 'Succeeded' -or $preview.Error) { throw 'The network-only preview did not succeed.' }

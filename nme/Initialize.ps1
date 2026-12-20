@@ -43,6 +43,14 @@ function Assert-NmePreviewScope($Preview, [string]$GroupId) {
     }
 }
 
+function Get-NmeDataProtectionStorage($Accounts) {
+    $dataProtection = @($Accounts | Where-Object { $_.Name -cmatch '^dps[a-z0-9]{13}$' })
+    $scriptedActions = @($Accounts | Where-Object { $_.Name -cmatch '^[a-z0-9]{3,24}$' -and @($_.Tags.Values) -ccontains 'CUSTOM_SCRIPTS_STORAGE_ACCOUNT' })
+    $taskAutomation = @($Accounts | Where-Object { $_.Name -cmatch '^[a-z0-9]{3,24}$' -and $_.Tags -and $_.Tags['NMW_OBJECT_TYPE'] -ceq 'TASK_RUNNER_DEPLOYMENT_RESOURCE' })
+    if ($dataProtection.Count -ne 1 -or $scriptedActions.Count -gt 1 -or $taskAutomation.Count -gt 1 -or @($Accounts).Count -ne ($dataProtection.Count + $scriptedActions.Count + $taskAutomation.Count)) { throw 'NMe storage must contain one data-protection account and at most one account each for scripted actions and Task Automation; unexpected or ambiguous accounts require review.' }
+    return $dataProtection[0]
+}
+
 function Get-NmePortalConfiguration([uri]$AppUri, [string]$Address) {
     $parsedAddress = $null
     if ($AppUri.Scheme -ne 'https' -or $AppUri.Port -ne 443 -or $AppUri.Host -notmatch '^[a-z0-9-]+\.azurewebsites\.net$' -or $AppUri.UserInfo -or $AppUri.Query -or $AppUri.Fragment -or -not [Net.IPAddress]::TryParse($Address, [ref]$parsedAddress)) { throw 'The management app HTTPS target or ARM-reported inbound address is invalid.' }
@@ -54,6 +62,27 @@ function Get-NmePortalConfiguration([uri]$AppUri, [string]$Address) {
 
 if ($CheckOnly) {
     Test-LeafTargetGuards
+    $coreStorage = @{ Name = 'dps0000000000000' }
+    $scriptStorage = @{ Name = 'fixturecssa0000000000000'; Tags = @{ role = 'CUSTOM_SCRIPTS_STORAGE_ACCOUNT' } }
+    $taskStorage = @{ Name = 'fixturetasks000000000000'; Tags = @{ NMW_OBJECT_TYPE = 'TASK_RUNNER_DEPLOYMENT_RESOURCE' } }
+    foreach ($inventory in @(@{ Accounts = @($coreStorage) }, @{ Accounts = @($scriptStorage, $coreStorage) }, @{ Accounts = @($taskStorage, $coreStorage) }, @{ Accounts = @($taskStorage, $scriptStorage, $coreStorage) })) {
+        if ((Get-NmeDataProtectionStorage $inventory.Accounts).Name -cne $coreStorage.Name) { throw 'The vendor data-protection account was not resolved independently of optional component storage.' }
+    }
+    foreach ($inventory in @(
+        @{ Accounts = @() },
+        @{ Accounts = @($scriptStorage) },
+        @{ Accounts = @($coreStorage, $coreStorage) },
+        @{ Accounts = @($coreStorage, $scriptStorage, $scriptStorage) },
+        @{ Accounts = @($coreStorage, $taskStorage, $taskStorage) },
+        @{ Accounts = @($coreStorage, @{ Name = 'cssa0000000000000' }) },
+        @{ Accounts = @($coreStorage, @{ Name = $taskStorage.Name }) },
+        @{ Accounts = @($coreStorage, @{ Name = $taskStorage.Name; Tags = @{ role = 'TASK_RUNNER_DEPLOYMENT_RESOURCE' } }) },
+        @{ Accounts = @($coreStorage, @{ Name = 'unreviewed' }) }
+    )) {
+        $rejected = $false
+        try { $null = Get-NmeDataProtectionStorage $inventory.Accounts } catch { $rejected = $true }
+        if (-not $rejected) { throw 'An unsafe NMe storage inventory was accepted.' }
+    }
     $probe = @{ publisherId = $desired.installation.publisher; offerId = $desired.installation.offer; productType = 'AzureApplication'; plans = @(@{ planId = $desired.installation.plan; planType = 'SolutionTemplate'; planArtifactsVersion = $desired.installation.version; artifacts = @(@{ name = 'DefaultTemplate'; uri = 'https://example.invalid/mainTemplate.json' }) }) }
     if ((Get-NmeTemplateArtifact $probe).Host -ne 'example.invalid') { throw 'The vendor artifact selection check failed.' }
     foreach ($change in @('PlanType', 'Version', 'Uri')) {
@@ -90,7 +119,7 @@ if ($CheckOnly) {
     $rejected = $false
     try { $null = Get-NmePortalConfiguration 'http://example.azurewebsites.net/' '192.0.2.1' } catch { $rejected = $true }
     if (-not $rejected) { throw 'An insecure management app request was accepted.' }
-    [pscustomobject]@{ OfflineChecksPassed = $true; SharedBrandName = $brand.name; SharedBrandResolved = $true; PublicPortalPreserved = $true; PrivateBackendsSelected = $true; VendorPackageGuardsPassed = $true; NetworkOverlapGuardsPassed = $true; DeploymentScopeGuardsPassed = $true; PortalTransportGuardsPassed = $true; AzureCallsMade = $false }
+    [pscustomobject]@{ OfflineChecksPassed = $true; SharedBrandName = $brand.name; SharedBrandResolved = $true; PublicPortalPreserved = $true; PrivateBackendsSelected = $true; VendorPackageGuardsPassed = $true; NetworkOverlapGuardsPassed = $true; DeploymentScopeGuardsPassed = $true; StorageInventoryGuardsPassed = $true; PortalTransportGuardsPassed = $true; AzureCallsMade = $false }
     return
 }
 
@@ -130,7 +159,8 @@ if ($Verify) {
     $sql = @($resources | Where-Object ResourceType -eq 'Microsoft.Sql/servers')
     $vault = @($resources | Where-Object ResourceType -eq 'Microsoft.KeyVault/vaults')
     $storage = @($resources | Where-Object ResourceType -eq 'Microsoft.Storage/storageAccounts')
-    if ($web.Count -ne 1 -or $sql.Count -ne 1 -or $vault.Count -ne 1 -or $storage.Count -ne 1) { throw 'The installed core NMe resources are missing or ambiguous.' }
+    if ($web.Count -ne 1 -or $sql.Count -ne 1 -or $vault.Count -ne 1) { throw 'The installed core NMe resources are missing or ambiguous.' }
+    $dataProtectionStorage = Get-NmeDataProtectionStorage $storage
     $vaultResponse = Invoke-AzRestMethod -Method GET -Path ($vault[0].ResourceId + '?api-version=2023-07-01') -DefaultProfile $context
     $authResponse = Invoke-AzRestMethod -Method GET -Path ($web[0].ResourceId + '/config/authsettingsV2?api-version=2024-04-01') -DefaultProfile $context
     $configResponse = Invoke-AzRestMethod -Method GET -Path ($web[0].ResourceId + '/config/web?api-version=2024-04-01') -DefaultProfile $context
@@ -158,8 +188,8 @@ if ($Verify) {
         sqlPublicAccessDisabled = $sql[0].Properties.publicNetworkAccess -eq 'Disabled'
         sqlEntraOnly = $sqlAuth.azureADOnlyAuthentication -eq $true
         vaultPublicAccessDisabled = $vaultProperties.publicNetworkAccess -eq 'Disabled'
-        storagePublicAccessDisabled = $storage[0].Properties.publicNetworkAccess -eq 'Disabled'
-        storageSharedKeyAccessAllowed = $storage[0].Properties.allowSharedKeyAccess -ne $false
+        storagePublicAccessDisabled = @($storage | Where-Object { $_.Properties.publicNetworkAccess -ne 'Disabled' }).Count -eq 0
+        storageSharedKeyAccessAllowed = $dataProtectionStorage.Properties.allowSharedKeyAccess -ne $false
         privateEndpointCount = $endpoints.Count
         privateEndpointsApproved = $endpointStates.Count -ge 4 -and @($endpointStates | Where-Object { $_ -ne 'Approved' }).Count -eq 0
         portalHttpStatus = if ($curlExitCode -eq 0) { [int]($curlResult -join '').Trim() } else { $null }

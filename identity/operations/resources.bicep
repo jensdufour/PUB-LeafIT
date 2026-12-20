@@ -7,6 +7,7 @@ param expectedSubscriptionId string
 @minLength(2)
 @maxLength(2)
 param vmNames string[]
+param syncVmName string = ''
 param scheduleStartTimes {
   Start: string
   Stop: string
@@ -35,7 +36,7 @@ resource schedulerRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
   name: guid(resourceGroup().id, 'dc-schedule-role')
   properties: {
     roleName: '${namePrefix}-dc-schedule'
-    description: 'Power control for the two owned DC VMs.'
+    description: 'Power control for the owned DC VMs and optional identity sync member.'
     type: 'CustomRole'
     assignableScopes: [resourceGroup().id]
     permissions: [
@@ -55,11 +56,13 @@ resource schedulerRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = {
   }
 }
 
-resource machines 'Microsoft.Compute/virtualMachines@2024-07-01' existing = [for name in vmNames: {
+var scheduledVmNames = concat(vmNames, empty(syncVmName) ? [] : [syncVmName])
+
+resource machines 'Microsoft.Compute/virtualMachines@2024-07-01' existing = [for name in scheduledVmNames: {
   name: name
 }]
 
-resource permissions 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (name, index) in vmNames: {
+resource permissions 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (name, index) in scheduledVmNames: {
   name: guid(machines[index].id, automation.id, schedulerRole.id)
   scope: machines[index]
   properties: {
@@ -88,7 +91,7 @@ resource runbook 'Microsoft.Automation/automationAccounts/runbooks@2024-10-23' =
   properties: {
     runbookType: 'PowerShell'
     runtimeEnvironment: runtime.name
-    description: 'Weekday DC start and stop. No guest commands or tag exemptions.'
+    description: 'Weekday identity VM start and stop. No guest commands or tag exemptions.'
     logProgress: false
     logVerbose: false
   }
@@ -124,6 +127,7 @@ resource bindings 'Microsoft.Automation/automationAccounts/jobSchedules@2023-11-
       ResourceGroupName: resourceGroup().name
       VmName1: vmNames[0]
       VmName2: vmNames[1]
+      SyncVmName: syncVmName
     }
   }
   dependsOn: [permissions, schedules]

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Apply, [switch]$CheckOnly, [switch]$ResourcesOnly, [switch]$ExplainPreview, [switch]$DnsOnly, [switch]$OperationsOnly, [switch]$RetireHealthSchedule)
+param([switch]$Apply, [switch]$CheckOnly, [switch]$ResourcesOnly, [switch]$ExplainPreview, [switch]$DnsOnly, [switch]$OperationsOnly, [switch]$RetireHealthSchedule, [switch]$IncludeSyncVm)
 
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
@@ -7,6 +7,7 @@ if ($ResourcesOnly -and -not $Apply) { throw 'ResourcesOnly requires an explicit
 if ($DnsOnly -and (-not $Apply -or $ResourcesOnly)) { throw 'DnsOnly requires Apply and cannot be combined with ResourcesOnly.' }
 if ($OperationsOnly -and ($ResourcesOnly -or $DnsOnly)) { throw 'OperationsOnly cannot be combined with other apply modes.' }
 if ($RetireHealthSchedule -and -not $OperationsOnly) { throw 'Health retirement requires the OperationsOnly migration.' }
+if ($IncludeSyncVm -and -not $OperationsOnly) { throw 'Adding the existing sync member is an operations-only change.' }
 
 function Get-Ipv4Range {
     param([string]$Cidr)
@@ -26,6 +27,17 @@ function Get-Ipv4Range {
 function Test-ApplicationConsistentRecoveryPoint {
     param([object[]]$RecoveryPoints, [datetime]$MinimumUtc)
     return (@($RecoveryPoints | Where-Object { $_.RecoveryPointType -eq 'AppConsistent' -and $_.RecoveryPointTime -and ([datetime]$_.RecoveryPointTime).ToUniversalTime() -ge $MinimumUtc }).Count -gt 0)
+}
+
+function Get-OwnedPowerScheduleBindings {
+    param([string]$AccountResourceId)
+    $entries = @((Get-ArmRead ($AccountResourceId + '/jobSchedules?api-version=2023-11-01')).value | Where-Object { $_.properties.runbook.name -ceq 'InvokeDomainControllerSchedule' })
+    foreach ($entry in $entries) {
+        if (-not ([string]$entry.id).StartsWith($AccountResourceId + '/jobSchedules/', [StringComparison]::OrdinalIgnoreCase)) { throw 'An owned schedule item escaped the exact Automation account.' }
+        $detail = Get-ArmRead ($entry.id + '?api-version=2023-11-01')
+        if ($detail.id -ine $entry.id -or $detail.properties.runbook.name -cne 'InvokeDomainControllerSchedule' -or $null -eq $detail.properties.parameters) { throw 'The exact native schedule item parameters are unreadable.' }
+        $detail
+    }
 }
 
 function Invoke-ScheduleMigration {
@@ -104,9 +116,21 @@ if ($CheckOnly) {
     & (Join-Path $PSScriptRoot 'Initialize-Prerequisites.ps1') -CheckOnly
     & (Join-Path $PSScriptRoot 'Initialize-PrivateInputs.ps1') -CheckOnly
     & (Join-Path $PSScriptRoot 'dc/Invoke-Schedule.ps1') -CheckOnly -VmName1 vm-example-dc1 -VmName2 vm-example-dc2
+    & (Join-Path $PSScriptRoot 'dc/Invoke-Schedule.ps1') -CheckOnly -VmName1 vm-example-dc1 -VmName2 vm-example-dc2 -SyncVmName vm-example-sync
     $rejected = $false
     try { & (Join-Path $PSScriptRoot 'dc/Invoke-Schedule.ps1') -CheckOnly -VmName1 vm-example-dc1 -VmName2 vm-example-dc1 | Out-Null } catch { $rejected = $true }
     if (-not $rejected) { throw 'The second DC name must reject a duplicate first-DC name.' }
+    & {
+        $fixtureAccount = '/subscriptions/fixture/resourceGroups/fixture/providers/Microsoft.Automation/automationAccounts/fixture'
+        $fixtureBinding = [pscustomobject]@{ id = $fixtureAccount + '/jobSchedules/fixture'; properties = [pscustomobject]@{ runbook = [pscustomobject]@{ name = 'InvokeDomainControllerSchedule' }; parameters = [pscustomobject]@{ VMName1 = 'vm-example-dc1'; vmName2 = 'vm-example-dc2'; SyncVmName = 'vm-example-sync' } } }
+        function Get-ArmRead {
+            param([string]$Path)
+            if ($Path.Contains('/jobSchedules?')) { return [pscustomobject]@{ value = @([pscustomobject]@{ id = $fixtureBinding.id; properties = [pscustomobject]@{ runbook = $fixtureBinding.properties.runbook; parameters = $null } }) } }
+            return $fixtureBinding
+        }
+        $resolved = @(Get-OwnedPowerScheduleBindings $fixtureAccount)
+        if ($resolved.Count -ne 1 -or $resolved[0].properties.parameters.SyncVmName -cne 'vm-example-sync') { throw 'A list response omitting parameters must use exact native item readback.' }
+    }
     & {
         $groupName = 'rg-example'
         $accountName = 'aa-example'
@@ -211,7 +235,7 @@ if ($CheckOnly) {
     if ($runtimeResources.Count -ne 1 -or $runtimeResources[0].properties.runtime.version -ne '7.6' -or $runtimeResources[0].properties.defaultPackages.Az -ne '15.1.0' -or $runbookResources.Count -ne 1 -or $runbookResources[0].properties.runbookType -ne 'PowerShell' -or -not $runbookResources[0].properties.runtimeEnvironment) { throw 'Supported runtime selection check failed.' }
     $scheduleActions = @($operationsTemplate.variables.operations | ForEach-Object { $_.action })
     $bindingResources = @($operationResources | Where-Object type -eq 'Microsoft.Automation/automationAccounts/jobSchedules')
-    if (($scheduleActions -join ',') -cne 'Start,Stop' -or $bindingResources.Count -ne 1 -or -not $bindingResources[0].properties.parameters.ContainsKey('VmName1') -or -not $bindingResources[0].properties.parameters.ContainsKey('VmName2') -or $bindingResources[0].properties.parameters.ContainsKey('VmNamesJson')) { throw 'Power schedules must use two scalar VM-name parameters and no Health action.' }
+    if (($scheduleActions -join ',') -cne 'Start,Stop' -or $bindingResources.Count -ne 1 -or -not $bindingResources[0].properties.parameters.ContainsKey('VmName1') -or -not $bindingResources[0].properties.parameters.ContainsKey('VmName2') -or -not $bindingResources[0].properties.parameters.ContainsKey('SyncVmName') -or $operationsTemplate.parameters.syncVmName.defaultValue -cne '' -or $bindingResources[0].properties.parameters.ContainsKey('VmNamesJson')) { throw 'Power schedules must use scalar DC names plus an optional empty-default sync name and no Health action.' }
     $schedulerActions = @($operationResources | Where-Object type -eq 'Microsoft.Authorization/roleDefinitions' | ForEach-Object { $_.properties.permissions } | ForEach-Object { $_.actions })
     if (@($schedulerActions | Where-Object { $_ -like '*/runCommand/*' }).Count) { throw 'The power scheduler must not have guest-execution permission.' }
     'PASS: two power schedules use scalar VM names without guest-execution permission.'
@@ -261,6 +285,11 @@ if ($privateIps[0] -eq $privateIps[1]) { throw 'DC IP addresses must be distinct
 foreach ($address in $privateIps) {
     $hostRange = Get-Ipv4Range ($address + '/32')
     if ($hostRange.First -lt $subnetRange.First + 4 -or $hostRange.First -ge $subnetRange.Last) { throw 'A DC IP is outside the subnet or reserved by Azure.' }
+}
+$connectSetupRdpPrivateIp = if ($settings.ContainsKey('TARGET_CONNECT_SETUP_RDP_PRIVATE_IP')) { $settings.TARGET_CONNECT_SETUP_RDP_PRIVATE_IP } else { '' }
+if ($connectSetupRdpPrivateIp) {
+    $rdpRange = Get-Ipv4Range ($connectSetupRdpPrivateIp + '/32')
+    if ($connectSetupRdpPrivateIp -in $privateIps -or $rdpRange.First -lt $subnetRange.First + 4 -or $rdpRange.First -ge $subnetRange.Last) { throw 'The optional setup-RDP destination must be a non-DC host inside the reviewed identity subnet.' }
 }
 $namePrefix = 'identity-{0}-{1}' -f $settings.TARGET_REGION_CODE, $settings.TARGET_INSTANCE
 $groupName = 'rg-' + $namePrefix
@@ -326,6 +355,7 @@ $parameters = @{
     addressPrefix = $settings.TARGET_VNET_ADDRESS_PREFIX
     subnetPrefix = $settings.TARGET_AD_SUBNET_PREFIX
     workloadSubnetPrefix = $workloadSubnetPrefix
+    connectSetupRdpPrivateIp = $connectSetupRdpPrivateIp
     privateIps = $privateIps
     computerNames = @('LEAFITDC01', 'LEAFITDC02')
     zones = $zones
@@ -505,7 +535,8 @@ foreach ($operation in @('Start', 'Stop')) {
     if ($existingSchedule) {
         $existingSchedules += [pscustomobject]@{ Name = 'Dc' + $operation }
         $existingStart = [TimeZoneInfo]::ConvertTime([datetimeoffset]::Parse($existingSchedule.properties.startTime), $zone)
-        if ($existingStart.Hour -ne $hour -or $existingStart.Minute -ne 0 -or $existingSchedule.properties.timeZone -ne 'Europe/Brussels') { throw 'Existing power-schedule timing differs; timing changes require separate review.' }
+        if ($existingStart.Hour -ne $hour -or $existingStart.Minute -ne 0 -or $existingSchedule.properties.timeZone -ne 'Europe/Brussels' -or $existingSchedule.properties.frequency -ne 'Week' -or $existingSchedule.properties.interval -ne 1 -or (@($existingSchedule.properties.advancedSchedule.weekDays | Sort-Object) -join ',') -ine 'Friday,Monday,Thursday,Tuesday,Wednesday') { throw 'Existing power-schedule timing/days differ; timing changes require separate review.' }
+        if ($existingSchedule.properties.isEnabled -ne $true) { throw 'An owned power schedule is paused; inspect any incomplete migration before automatic reapplication.' }
         $startTimes[$operation] = $existingStart.UtcDateTime.ToString('o')
         continue
     }
@@ -521,12 +552,47 @@ if ($healthSchedule) {
 }
 $existingBindings = @(if ($existingSchedules.Count) { Get-AzAutomationScheduledRunbook -ResourceGroupName $groupName -AutomationAccountName $accountName -RunbookName 'InvokeDomainControllerSchedule' -DefaultProfile $context })
 $legacyHealthPresent = [bool]$healthSchedule -or (@($existingBindings | Where-Object ScheduleName -eq 'DcHealth').Count -gt 0)
+$syncVmName = if ($settings.ContainsKey('TARGET_CONNECT_SCHEDULE_VM_NAME')) { $settings.TARGET_CONNECT_SCHEDULE_VM_NAME } else { '' }
+if ($IncludeSyncVm) { $syncVmName = 'vm-' + $namePrefix + '-sync' }
+if ($syncVmName) {
+    if ($syncVmName -cne ('vm-' + $namePrefix + '-sync')) { throw 'The optional scheduled sync VM differs from the exact paired identity member.' }
+    $syncVmId = $groupScope + '/providers/Microsoft.Compute/virtualMachines/' + $syncVmName
+    $syncVm = Get-ArmRead ($syncVmId + '?api-version=2024-07-01')
+    if ($syncVm.tags.workload -cne 'identity' -or $syncVm.tags.'managed-by' -cne 'bicep' -or $syncVm.properties.provisioningState -cne 'Succeeded') { throw 'The existing sync-member ownership/provisioning is not verified.' }
+}
+$sourceContent = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'dc/Invoke-Schedule.ps1'))
+if ($OperationsOnly -and $syncVmName -and $settings.ContainsKey('TARGET_CONNECT_SCHEDULE_VM_NAME') -and -not $legacyHealthPresent) {
+    $nativeBindings = @(Get-OwnedPowerScheduleBindings ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName))
+    $currentParametersMatch = $nativeBindings.Count -eq 2
+    foreach ($action in @('Start','Stop')) {
+        $matchedBindings = @($nativeBindings | Where-Object { $_.properties.schedule.name -ceq ('Dc' + $action) })
+        if ($matchedBindings.Count -ne 1) { $currentParametersMatch = $false; continue }
+        $values = @{}
+        foreach ($property in $matchedBindings[0].properties.parameters.PSObject.Properties) { $values[$property.Name.ToLowerInvariant()] = [string]$property.Value }
+        $expected = @{ action = $action; tenantid = $settings.TARGET_TENANT_ID; subscriptionid = $settings.TARGET_SUBSCRIPTION_ID; resourcegroupname = $groupName; vmname1 = $vmNames[0]; vmname2 = $vmNames[1]; syncvmname = $syncVmName }
+        if ($values.Count -ne $expected.Count -or @($expected.Keys | Where-Object { $values[$_] -cne $expected[$_] }).Count) { $currentParametersMatch = $false }
+    }
+    $published = Invoke-AzRestMethod -Method GET -Path ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName + '/runbooks/InvokeDomainControllerSchedule/content?api-version=2024-10-23') -DefaultProfile $context
+    $automation = Get-ArmRead ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName + '?api-version=2023-11-01')
+    $powerRole = @(foreach ($scheduledName in @($vmNames) + @($syncVmName)) {
+        $scheduledId = $groupScope + '/providers/Microsoft.Compute/virtualMachines/' + $scheduledName
+        Get-AzRoleAssignment -ObjectId $automation.identity.principalId -RoleDefinitionName ($namePrefix + '-dc-schedule') -Scope $scheduledId -DefaultProfile $context | Where-Object { $_.Scope -ieq $scheduledId }
+    })
+    $currentRuntime = Get-ArmRead ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName + '/runtimeEnvironments/DcPowerShell76?api-version=2024-10-23')
+    $currentRunbook = Get-ArmRead ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName + '/runbooks/InvokeDomainControllerSchedule?api-version=2024-10-23')
+    $runtimeMatches = $currentRunbook.properties.state -ceq 'Published' -and $currentRunbook.properties.runtimeEnvironment -ceq 'DcPowerShell76' -and $currentRuntime.properties.runtime.language -ceq 'PowerShell' -and $currentRuntime.properties.runtime.version -ceq '7.6' -and $currentRuntime.properties.defaultPackages.az -ceq '15.1.0'
+    if ($currentParametersMatch -and $powerRole.Count -eq 3 -and $runtimeMatches -and $published.StatusCode -eq 200 -and ($published.Content -replace "`r`n", "`n") -ceq ($sourceContent -replace "`r`n", "`n")) {
+        [pscustomobject]@{ OperationsOnly = $true; SyncVmIncluded = $true; NoChange = $true; MutationRequests = 0; ExistingTwoScheduleBindingsVerified = $true; PublishedContentAndScopedRoleVerified = $true; CurrentVmPowerNotChanged = $true }
+        return
+    }
+}
 $operationParameters = @{
     location = $settings.TARGET_LOCATION
     namePrefix = $namePrefix
     expectedTenantId = $settings.TARGET_TENANT_ID
     expectedSubscriptionId = $settings.TARGET_SUBSCRIPTION_ID
     vmNames = $vmNames
+    syncVmName = $syncVmName
     scheduleStartTimes = $startTimes
     jobScheduleIds = @{ Start = [guid]::NewGuid().ToString(); Stop = [guid]::NewGuid().ToString() }
     configureSchedules = ($existingSchedules.Count -eq 0)
@@ -546,6 +612,17 @@ Invoke-OperationsDeployment -PreviewOnly
 $operationParameters.enableSchedules = $false
 [pscustomobject]@{ SchedulingPreviewSucceeded = $true; ApplyRequested = $Apply.IsPresent; ExistingBindingsToReplace = $existingBindings.Count; LegacyHealthPresent = $legacyHealthPresent; HealthRetirementRequested = $RetireHealthSchedule.IsPresent; VmActionsPlanned = $false }
 if (-not $Apply) { return }
+if ($IncludeSyncVm -and -not $settings.ContainsKey('TARGET_CONNECT_SCHEDULE_VM_NAME')) {
+    $envPath = Join-Path $repo '.env'
+    $handle = [IO.File]::Open($envPath,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+    try {
+        $bytes = [byte[]]::new($handle.Length); $handle.ReadExactly($bytes,0,$bytes.Length)
+        $text = [Text.UTF8Encoding]::new($false,$true).GetString($bytes)
+        if ([regex]::IsMatch($text,'(?m)^\s*TARGET_CONNECT_SCHEDULE_VM_NAME\s*=')) { throw 'The sync schedule input changed after preview; it was not overwritten.' }
+        $addition = $(if ($text.EndsWith("`n")) { '' } else { [Environment]::NewLine }) + 'TARGET_CONNECT_SCHEDULE_VM_NAME=' + $syncVmName + [Environment]::NewLine
+        $output = [Text.UTF8Encoding]::new($false).GetBytes($addition); $handle.Position = $handle.Length; $handle.Write($output,0,$output.Length); $handle.Flush($true)
+    } finally { $handle.Dispose() }
+}
 $updateSchedules = {
 Invoke-OperationsDeployment
 $runtimePath = $groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName + '/runtimeEnvironments/DcPowerShell76?api-version=2024-10-23'
@@ -571,6 +648,10 @@ $operationParameters.enableSchedules = $true
 Invoke-OperationsDeployment
 $bindings = @(Get-AzAutomationScheduledRunbook -ResourceGroupName $groupName -AutomationAccountName $accountName -RunbookName 'InvokeDomainControllerSchedule')
 if ($bindings.Count -ne 2 -or (@($bindings | ForEach-Object ScheduleName | Sort-Object) -join ',') -cne 'DcStart,DcStop') { throw 'Expected exactly the two power-schedule bindings before resume.' }
+if ($syncVmName) {
+    $nativeBindings = @(Get-OwnedPowerScheduleBindings ($groupScope + '/providers/Microsoft.Automation/automationAccounts/' + $accountName))
+    if ($nativeBindings.Count -ne 2 -or @($nativeBindings | Where-Object { @($_.properties.parameters.PSObject.Properties | Where-Object { $_.Name -ieq 'SyncVmName' -and [string]$_.Value -ceq $syncVmName }).Count -ne 1 }).Count) { throw 'Both exact power bindings must include the reviewed sync member before schedule resume.' }
+}
 }
 if ($existingSchedules.Count) {
     Invoke-ScheduleMigration -Schedules $existingSchedules -Bindings $existingBindings -Update $updateSchedules -RetireHealthSchedule:$RetireHealthSchedule
@@ -583,9 +664,19 @@ $evidence = [ordered]@{
     initialAdHealthPassed = $true
     protectedBackupItemCount = 2
     scheduledJobCount = 2
+    scheduledSyncMemberIncluded = [bool]$syncVmName
     scheduledColdStartVerified = $false
     forestRecoveryTested = $false
     cleanTenantRebuildVerified = $false
 }
-[IO.File]::WriteAllText((Join-Path $artifactDirectory 'verification.json'), ($evidence | ConvertTo-Json))
-[pscustomobject]@{ ResourceDeploymentSucceeded = $true; DomainControllerCount = 2; InitialAdHealthPassed = $true; ScheduleConfigured = $true; BackupConfigured = $true; ScheduledColdStartVerified = $false; CleanTenantRebuildVerified = $false }
+if ($OperationsOnly) {
+    $evidence.initialAdHealthPassed = $null
+    $evidence.scope = 'ExistingIdentityPowerScheduleOnly'
+    $evidence.vmConfigurationAttempted = $false
+    $evidence.freshAdHealthCheckPerformed = $false
+    [IO.File]::WriteAllText((Join-Path $artifactDirectory 'operations-verification.json'), ($evidence | ConvertTo-Json))
+    [pscustomobject]@{ OperationsDeploymentSucceeded = $true; SyncVmIncluded = [bool]$syncVmName; ExistingTwoScheduleBindingsVerified = $true; CurrentVmPowerNotChanged = $true; FreshAdHealthCheckPerformed = $false; ScheduledColdStartVerified = $false }
+} else {
+    [IO.File]::WriteAllText((Join-Path $artifactDirectory 'verification.json'), ($evidence | ConvertTo-Json))
+    [pscustomobject]@{ ResourceDeploymentSucceeded = $true; DomainControllerCount = 2; InitialAdHealthPassed = $true; ScheduleConfigured = $true; BackupConfigured = $true; ScheduledColdStartVerified = $false; CleanTenantRebuildVerified = $false }
+}

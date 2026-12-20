@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "permissionType": "Delegated",
+  "consentDoesNotAuthorizeDeployment": true,
+  "readOnlyScopes": [
+    "DeviceManagementConfiguration.Read.All",
+    "DeviceManagementApps.Read.All",
+    "DeviceManagementServiceConfig.Read.All",
+    "DeviceManagementScripts.Read.All",
+    "DeviceManagementManagedDevices.Read.All",
+    "Group.Read.All",
+    "Organization.Read.All"
+  ],
+  "implementationScopes": [
+    "DeviceManagementConfiguration.ReadWrite.All",
+    "DeviceManagementApps.ReadWrite.All",
+    "DeviceManagementServiceConfig.ReadWrite.All",
+    "DeviceManagementScripts.ReadWrite.All",
+    "DeviceManagementManagedDevices.Read.All",
+    "Group.ReadWrite.All",
+    "Organization.Read.All"
+  ],
+  "scopePurpose": {
+    "DeviceManagementConfiguration.ReadWrite.All": "Read and later manage reviewed configuration, compliance and endpoint-security policy definitions and assignments.",
+    "DeviceManagementApps.ReadWrite.All": "Read and later manage reviewed app packages, app protection/configuration, assignments, and the documented Company Portal branding-profile update operation.",
+    "DeviceManagementServiceConfig.ReadWrite.All": "Read and later manage reviewed enrollment/service configuration and the documented Company Portal branding-profile create operation; connector changes remain separately approved.",
+    "DeviceManagementScripts.ReadWrite.All": "Read and later manage approved Windows/macOS management scripts, health/remediation and related script resources. This capability can deploy executable code, so content review, licensing, owned-object checks and separate assignment approval remain mandatory.",
+    "DeviceManagementManagedDevices.Read.All": "Read device inventory and policy/reporting readiness only; no managed-device mutation permission.",
+    "Group.ReadWrite.All": "Broad delegated group capability needed for later managed targeting groups, not an object-scoped OAuth grant. Automation must independently restrict writes to explicitly owned non-role-assignable groups and approved membership; unrelated groups remain out of scope.",
+    "Organization.Read.All": "Verify the target organization and read product/service-plan prerequisites without assigning licenses."
+  },
+  "excludedCapabilities": [
+    "Managed-device write, wipe, retire, reset and other privileged device actions",
+    "Intune RBAC role/assignment writes",
+    "Directory.ReadWrite.All, user, application-registration or consent-management write scopes",
+    "Conditional Access policy changes",
+    "Password, LAPS secret or BitLocker recovery-key retrieval",
+    "Automatic licensing changes or purchases",
+    "Cloud PC, AVD or Azure infrastructure provisioning"
+  ],
+  "reference": "https://learn.microsoft.com/graph/permissions-reference"
+}

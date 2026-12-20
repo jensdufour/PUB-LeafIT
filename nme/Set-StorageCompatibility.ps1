@@ -3,6 +3,7 @@
 param(
     [switch]$CheckOnly,
     [switch]$Apply,
+    [switch]$BriefReapplication,
     [ValidateSet('DataProtection', 'ScriptedActions', 'TaskAutomation')][string]$StorageRole = 'DataProtection'
 )
 
@@ -35,12 +36,17 @@ function Select-NmePrivateStorage($Accounts, [string]$GroupId, [string]$Role) {
     return $selected[0]
 }
 
-function Assert-NmeExceptionWindow([string]$Approved, [string]$Expires, [int]$MaximumDays) {
+function Assert-NmeExceptionWindow([string]$Approved, [string]$Expires, [int]$MaximumDays, [bool]$PermitElapsedOriginalWindow = $false) {
     try {
         $approvedAt = [datetimeoffset]::Parse($Approved, [Globalization.CultureInfo]::InvariantCulture)
         $expiresAt = [datetimeoffset]::Parse($Expires, [Globalization.CultureInfo]::InvariantCulture)
     } catch { throw 'The private exception timestamps are invalid.' }
-    if ($MaximumDays -lt 1 -or $approvedAt.Offset -ne [timespan]::Zero -or $expiresAt.Offset -ne [timespan]::Zero -or $approvedAt -gt [datetimeoffset]::UtcNow -or $expiresAt -le [datetimeoffset]::UtcNow -or $expiresAt -le $approvedAt -or $expiresAt -gt $approvedAt.AddDays($MaximumDays)) { throw 'The private exception is expired, future-dated, or exceeds its documented window. Automatic renewal is prohibited.' }
+    if ($MaximumDays -lt 1 -or $approvedAt.Offset -ne [timespan]::Zero -or $expiresAt.Offset -ne [timespan]::Zero -or $approvedAt -gt [datetimeoffset]::UtcNow -or (-not $PermitElapsedOriginalWindow -and $expiresAt -le [datetimeoffset]::UtcNow) -or $expiresAt -le $approvedAt -or $expiresAt -gt $approvedAt.AddDays($MaximumDays)) { throw 'The private exception is expired, future-dated, or exceeds its documented window. Automatic renewal is prohibited.' }
+}
+
+function Assert-NmeBriefReapplication {
+    param([string]$Role, [bool]$NewInputs, $Validity)
+    if ($Role -cne 'DataProtection' -or $NewInputs -or $Validity.reapplicationResetsFullWindow -cne $false -or $Validity.fullWindowsPerTrackedResourceOrGroup -ne 1 -or $Validity.reapplicationCaveat -isnot [string] -or $Validity.reapplicationCaveat.IndexOf('brief reapplication before daily removal', [StringComparison]::OrdinalIgnoreCase) -lt 0 -or $Validity.reapplicationCaveat.IndexOf('not a new full exemption period', [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw 'DocumentedOneOffOriginalResourceReapplicationRequired' }
 }
 
 if ($CheckOnly) {
@@ -102,6 +108,14 @@ if ($CheckOnly) {
         try { Assert-NmeExceptionWindow $now.AddMinutes(-2).ToString('o') $expires.ToString('o') 1 } catch { $rejected = $true }
         if (-not $rejected) { throw 'An expired or overlong exception was accepted.' }
     }
+    Assert-NmeExceptionWindow $now.AddDays(-2).ToString('o') $now.AddDays(-1).ToString('o') 1 $true
+    $validity = @{ reapplicationResetsFullWindow = $false; fullWindowsPerTrackedResourceOrGroup = 1; reapplicationCaveat = 'brief reapplication before daily removal, not a new full exemption period' }
+    Assert-NmeBriefReapplication 'DataProtection' $false $validity
+    foreach ($case in @(@{ role = 'TaskAutomation'; newInputs = $false; validity = $validity }, @{ role = 'DataProtection'; newInputs = $true; validity = $validity }, @{ role = 'DataProtection'; newInputs = $false; validity = @{ reapplicationResetsFullWindow = $true; fullWindowsPerTrackedResourceOrGroup = 1; reapplicationCaveat = $validity.reapplicationCaveat } })) {
+        $rejected = $false
+        try { Assert-NmeBriefReapplication $case.role $case.newInputs $case.validity } catch { $rejected = $true }
+        if (-not $rejected) { throw 'RenewalOrUnselectedBriefReapplicationAccepted' }
+    }
     [pscustomobject]@{ OfflineChecksPassed = $true; StorageOnlyScopeChecked = $true; RoleSpecificSelectionVerified = $true; TaskAutomationRequiresExplicitRole = $true; PrivateAccessGuardsPassed = $true; ExpiryGuardsPassed = $true; AzureCallsMade = $false }
     return
 }
@@ -149,12 +163,13 @@ if ($inputs.Count -ne $names.Count -or $inputs[$names[0]] -cne [string]$guide.ta
 foreach ($name in $names) {
     if ([string]::IsNullOrWhiteSpace($inputs[$name]) -or $inputs[$name] -match '[\r\n"''=]') { throw 'A private exception input cannot be safely recorded as dotenv data.' }
 }
-Assert-NmeExceptionWindow $inputs[$names[2]] $inputs[$names[3]] ([int]$guide.validity.fullWindowDays)
+if ($BriefReapplication) { Assert-NmeBriefReapplication $StorageRole $newInputs $guide.validity }
+Assert-NmeExceptionWindow $inputs[$names[2]] $inputs[$names[3]] ([int]$guide.validity.fullWindowDays) $BriefReapplication.IsPresent
 $tagName = $inputs[$names[0]]
 $tagValue = $inputs[$names[1]]
 if ($beforeTags.ContainsKey($tagName) -and $beforeTags[$tagName] -cne $tagValue) { throw 'The existing storage security tag conflicts with the reviewed exception.' }
 if (-not $Apply) {
-    [pscustomobject]@{ Mode = 'Preview'; StorageRole = $StorageRole; ResourceOnlyScope = $true; PrivateNetworkingPreserved = $true; ExceptionTagRequired = -not $beforeTags.ContainsKey($tagName); SharedKeyChangeRequired = $storage.Properties.allowSharedKeyAccess -ne $true; ExistingExpiryPreserved = -not $newInputs; AzureChangesMade = $false }
+    [pscustomobject]@{ Mode = 'Preview'; StorageRole = $StorageRole; BriefOneOffReapplication = $BriefReapplication.IsPresent; ResourceOnlyScope = $true; PrivateNetworkingPreserved = $true; ExceptionTagRequired = -not $beforeTags.ContainsKey($tagName); SharedKeyChangeRequired = $storage.Properties.allowSharedKeyAccess -ne $true; ExistingExpiryPreserved = -not $newInputs; AzureChangesMade = $false }
     return
 }
 
@@ -162,6 +177,15 @@ if (-not $Apply) {
 if ($LASTEXITCODE -ne 0) { throw 'The private exception inputs must be ignored before apply.' }
 $trackedInputs = @(& git -C $repo ls-files -- .env private)
 if ($LASTEXITCODE -ne 0 -or $trackedInputs.Count) { throw 'Private inputs and evidence must remain untracked.' }
+$briefIntentPath = Join-Path $repo 'private/nme/dataprotection-brief-reapplication-intent.json'
+if ($BriefReapplication -and (-not $beforeTags.ContainsKey($tagName) -or $storage.Properties.allowSharedKeyAccess -ne $true)) {
+    & git -C $repo check-ignore -q -- 'private/nme/dataprotection-brief-reapplication-intent.json'
+    if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $briefIntentPath)) { throw 'BriefReapplicationAlreadyConsumedOrPendingDoNotRepeat' }
+    $state = @{ schemaVersion = 1; owner = 'nme.dataprotection.brief-reapplication'; resourceId = $storage.ResourceId; sourceSha256 = (Get-FileHash -LiteralPath $PSCommandPath).Hash; governanceSha256 = (Get-FileHash -LiteralPath (Join-Path $repo 'private/nme-governance.json')).Hash; originalApprovedUtc = $inputs[$names[2]]; originalExpiresUtc = $inputs[$names[3]]; createdUtc = [datetimeoffset]::UtcNow.ToString('o'); oneOffOnly = $true; windowReset = $false; status = 'WriteIntentDoNotReplay'; credentialRequests = 0 }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $state -Depth 5 -Compress -WarningAction Stop))
+    $stream = [IO.File]::Open($briefIntentPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+}
 if ($newInputs) {
     $lines = @('') + @($names | ForEach-Object { $_ + '=' + $inputs[$_] })
     [IO.File]::AppendAllText((Join-Path $repo '.env'), ([string]::Join([Environment]::NewLine, $lines) + [Environment]::NewLine), [Text.UTF8Encoding]::new($false))
@@ -189,4 +213,4 @@ if ($tagReadback.Properties.allowSharedKeyAccess -ne $true) {
 $after = Get-AzResource -ResourceId $storage.ResourceId -ExpandProperties -DefaultProfile $context
 Assert-NmePrivateStorage $after $groupId $StorageRole
 if ($after.Properties.allowSharedKeyAccess -ne $true -or $after.Tags[$tagName] -cne $tagValue) { throw 'The approved storage authentication compatibility change did not persist.' }
-[pscustomobject]@{ Mode = if ($changed) { 'Applied' } else { 'NoChange' }; StorageRole = $StorageRole; StorageOnlyScope = $true; PrivateNetworkingPreserved = $true; SharedKeyAccessVerified = $true; OriginalExpiryPreserved = $true; AutomaticRenewalEnabled = $false; StorageCredentialsRetrieved = $false; AzureChangesMade = $changed }
+[pscustomobject]@{ Mode = if ($changed) { 'Applied' } else { 'NoChange' }; StorageRole = $StorageRole; BriefOneOffReapplication = $BriefReapplication.IsPresent; StorageOnlyScope = $true; PrivateNetworkingPreserved = $true; SharedKeyAccessVerified = $true; OriginalExpiryPreserved = $true; AutomaticRenewalEnabled = $false; StorageCredentialsRetrieved = $false; AzureChangesMade = $changed }

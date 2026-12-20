@@ -9,7 +9,9 @@ param(
     [switch]$CaptureCanary,
     [switch]$CaptureRecovery,
     [switch]$AccessDiagnostic,
-    [switch]$NativeReadControl
+    [switch]$NativeReadControl,
+    [switch]$AfterMetadataRepair,
+    [switch]$PreparationRecovery
 )
 
 $ErrorActionPreference = $WarningPreference = 'Stop'
@@ -278,7 +280,7 @@ finally { if ($identity) { $identity.Dispose() }; $identity = $metadata = $Metad
 function Get-LeafSmbEvidencePath {
     param([string]$Name, [switch]$Original)
     if ($Name -cnotin @('preview', 'probe-intent', 'probe-result', 'probe-removal-intent', 'probe-removal', 'intent', 'result', 'removal-intent', 'removal', 'lock')) { throw 'OwnedEvidenceNameRequired' }
-    return 'private/avd/profile-smb-acl-' + $(if (-not $Original) { if ($NativeReadControl) { 'native-read-' } elseif ($AccessDiagnostic) { 'access-read-' } elseif ($CaptureRecovery) { 'capture-read-' } elseif ($CaptureCanary) { 'capture-canary-' } elseif ($FreshReadRetry) { 'read-retry-' } elseif ($SecondaryLogonRecovery) { 'seclogon-' } }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
+    return 'private/avd/profile-smb-acl-' + $(if (-not $Original) { if ($AfterMetadataRepair) { 'netbios-read-' } elseif ($NativeReadControl) { 'native-read-' } elseif ($AccessDiagnostic) { 'access-read-' } elseif ($CaptureRecovery) { 'capture-read-' } elseif ($CaptureCanary) { 'capture-canary-' } elseif ($FreshReadRetry) { 'read-retry-' } elseif ($SecondaryLogonRecovery) { 'seclogon-' } }) + $Name + $(if ($Name -ceq 'lock') { '.lock' } else { '.json' })
 }
 
 function Assert-LeafSmbPrivatePaths {
@@ -775,9 +777,20 @@ function Read-LeafSmbCaptureRecoveryEvidence {
         foreach ($alias in $nativePaths.Keys) { $documents[$alias] = Read-LeafSmbDocument $Data $nativePaths[$alias]; $hashes[$alias] = $Data.files[$nativePaths[$alias]].sha256 }
         Assert-LeafSmbNativeProof $Data.original.vm $documents $hashes
     }
+    if ($AfterMetadataRepair) {
+        $repairPaths = Get-LeafSmbPostRepairProofPaths
+        foreach ($alias in $repairPaths.Keys) { if ($alias -cin @('RepairReaderArchive', 'RepairServiceArchive')) { Add-LeafSmbFrozen $Data $repairPaths[$alias]; $documents[$alias] = $null } else { $documents[$alias] = Read-LeafSmbDocument $Data $repairPaths[$alias] }; $hashes[$alias] = $Data.files[$repairPaths[$alias]].sha256 }
+        Assert-LeafSmbPostRepairProof $Data.original.vm $documents $hashes
+        if ($documents.RepairPrepared.inputs.AccountId -ine $Data.original.plan.accountId -or $documents.RepairPrepared.inputs.ExpectedDomainSid -cne $Data.original.plan.nativeAdProperties.domainSid) { throw 'ExactOriginalProfileAccountAndDomainRequiredAfterRepair' }
+    }
+    if ($PreparationRecovery) {
+        $preparationPaths = Get-LeafSmbPreparationProofPaths
+        foreach ($alias in $preparationPaths.Keys) { if ($alias -cin @('PreparationReaderArchive', 'PreparationServiceArchive')) { Add-LeafSmbFrozen $Data $preparationPaths[$alias]; $documents[$alias] = $null } else { $documents[$alias] = Read-LeafSmbDocument $Data $preparationPaths[$alias] }; $hashes[$alias] = $Data.files[$preparationPaths[$alias]].sha256 }
+        Assert-LeafSmbPreparationProof $Data.original.vm $documents $hashes
+    }
     $original = Read-LeafSmbDocument $Data 'private/avd/profile-smb-acl-preview.json'
     $originalHash = $Data.files['private/avd/profile-smb-acl-preview.json'].sha256
-    $servicePaths = @{}; foreach ($name in @('preview', 'start-intent', 'start-result')) { $servicePaths[$name] = Get-LeafSmbServiceEvidencePath $name $false $true ([bool]$AccessDiagnostic) ([bool]$NativeReadControl) }
+    $servicePaths = @{}; foreach ($name in @('preview', 'start-intent', 'start-result')) { $servicePaths[$name] = Get-LeafSmbServiceEvidencePath $name $false $true ([bool]$AccessDiagnostic) ([bool]$NativeReadControl) ([bool]$AfterMetadataRepair) ([bool]$PreparationRecovery) }
     $plan = Read-LeafSmbDocument $Data $servicePaths.preview
     $intent = Read-LeafSmbDocument $Data $servicePaths['start-intent']
     $proof = Read-LeafSmbDocument $Data $servicePaths['start-result']
@@ -1326,7 +1339,7 @@ function Test-LeafSmbTransportAst {
 
 function Test-LeafSmbCore {
     param($Compiled, $Sources)
-    $FreshReadRetry = $CaptureCanary = $CaptureRecovery = $AccessDiagnostic = $NativeReadControl = $false
+    $FreshReadRetry = $CaptureCanary = $CaptureRecovery = $AccessDiagnostic = $NativeReadControl = $AfterMetadataRepair = $PreparationRecovery = $false
     $checks = Test-LeafSmbReadRetryClosed
     & {
         $FreshReadRetry = $true
@@ -1572,6 +1585,8 @@ try {
     if ($CaptureRecovery -and ($CaptureCanary -or $SecondaryLogonRecovery -or $FreshReadRetry)) { throw 'SeparateVerifiedCaptureReadNamespaceRequired' }
     if ($AccessDiagnostic -and -not $CaptureRecovery) { throw 'AccessDiagnosticRequiresVerifiedCapture' }
     if ($NativeReadControl -and -not $AccessDiagnostic) { throw 'NativeReadRequiresClosedAccessDiagnostic' }
+    if ($AfterMetadataRepair -and -not $NativeReadControl) { throw 'PostRepairRequiresClosedNativeRead' }
+    if ($PreparationRecovery -and -not $AfterMetadataRepair) { throw 'PreparationRecoveryRequiresPostRepairProof' }
     if ($CaptureCanary -and ($SecondaryLogonRecovery -or $FreshReadRetry -or $Mode -ceq 'Inspect')) { throw 'CaptureCanaryMustBeCredentialFreeProbeOnly' }
     if ($FreshReadRetry -and -not $SecondaryLogonRecovery) { throw 'FreshReadRequiresSecondaryLogonRecovery' }
     foreach ($library in @(
@@ -1580,7 +1595,7 @@ try {
         @{ path = 'identity/dc/Configure-ProfileAclAdministrators.ps1'; names = @('Get-LeafAclAdminHash', 'Assert-LeafAclAdminGuid') },
         @{ path = 'nme/Test-ProfileRootAcl.ps1'; names = @('Get-LeafProfileRootAclWorkerSource') },
         @{ path = 'identity/Inspect-ProfileRootAclSmb.ps1'; names = @('Get-LeafSmbRootAclSource', 'Get-LeafSmbNativeAclSource') },
-        @{ path = 'identity/Set-ProfileSmbLogonService.ps1'; names = @('Get-LeafSmbServiceEvidencePath', 'Get-LeafSmbReadRetryInputs', 'Assert-LeafSmbServiceFields', 'Assert-LeafSmbReadRetryClosed', 'Test-LeafSmbReadRetryClosed', 'Get-LeafSmbCaptureProofPaths', 'Assert-LeafSmbCaptureProof', 'Get-LeafSmbAccessProofPaths', 'Assert-LeafSmbAccessProof', 'Get-LeafSmbNativeProofPaths', 'Assert-LeafSmbNativeProof') }
+        @{ path = 'identity/Set-ProfileSmbLogonService.ps1'; names = @('Get-LeafSmbServiceEvidencePath', 'Get-LeafSmbReadRetryInputs', 'Assert-LeafSmbServiceFields', 'Assert-LeafSmbReadRetryClosed', 'Test-LeafSmbReadRetryClosed', 'Get-LeafSmbCaptureProofPaths', 'Assert-LeafSmbCaptureProof', 'Get-LeafSmbAccessProofPaths', 'Assert-LeafSmbAccessProof', 'Get-LeafSmbNativeProofPaths', 'Assert-LeafSmbNativeProof', 'Get-LeafSmbPostRepairProofPaths', 'Assert-LeafSmbPostRepairProof', 'Get-LeafSmbPreparationProofPaths', 'Assert-LeafSmbPreparationProof') }
     )) { . ([scriptblock]::Create(((Get-LeafSmbFunctions $library.path $library.names) -join "`n"))) }
     $data = @{ files = [ordered]@{}; client = $null }
     foreach ($relative in @($publicHashes.Keys) + @('identity/Read-ProfileRootAclSmb.ps1', 'identity/profile-root-acl-smb.bicep')) {

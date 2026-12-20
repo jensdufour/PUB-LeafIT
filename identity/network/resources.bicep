@@ -12,6 +12,7 @@ param dnsStage string = 'Both'
 
 param workloadSubnetPrefix string = ''
 param manageEgress bool = true
+param connectSetupRdpPrivateIp string = ''
 
 resource outboundIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (manageEgress) {
   name: 'pip-${namePrefix}-egress'
@@ -58,6 +59,23 @@ var workloadDomainRules = [for rule in (empty(workloadSubnetPrefix) ? [] : domai
   }
 }]
 
+var connectSetupRdpRules = empty(connectSetupRdpPrivateIp) ? [] : [
+  {
+    name: 'AllowConnectBastionRdp'
+    properties: {
+      description: 'LeafIT temporary Connect setup; remove explicitly after use.'
+      priority: 100
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: 'Tcp'
+      sourceAddressPrefix: '168.63.129.16/32'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '${connectSetupRdpPrivateIp}/32'
+      destinationPortRange: '3389'
+    }
+  }
+]
+
 resource securityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: 'nsg-${namePrefix}-adds'
   location: location
@@ -67,7 +85,7 @@ resource securityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
       {
         name: 'DenyInteractiveManagement'
         properties: {
-          priority: 100
+          priority: empty(connectSetupRdpPrivateIp) ? 100 : 105
           direction: 'Inbound'
           access: 'Deny'
           protocol: 'Tcp'
@@ -103,7 +121,7 @@ resource securityGroup 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
           destinationPortRange: '*'
         }
       }
-    ], workloadDomainRules)
+    ], workloadDomainRules, connectSetupRdpRules)
   }
 }
 

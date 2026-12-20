@@ -1,0 +1,772 @@
+{
+  "schemaVersion": 1,
+  "assignments": [],
+  "owner": "MicrosoftGraph",
+  "assignmentGate": "Separate approval, corporate ownership/workload targeting, conflict review and actual-device acceptance are required. Applicability metadata does not enforce targeting.",
+  "policies": [
+    {
+      "key": "windows.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "LeafIT-WIN-COMP-DeviceHealth-Corporate",
+        "description": "LeafIT source key: windows.compliance.health. Evaluates OS, firewall and antivirus health; does not configure them or Conditional Access. Corporate single-session Windows only; targeting is a separate gate.",
+        "osMinimumVersion": "10.0.26200.0",
+        "activeFirewallRequired": true,
+        "antivirusRequired": true,
+        "antiSpywareRequired": true,
+        "scheduledActionsForRule": [
+          { "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }
+        ]
+      },
+      "prerequisites": ["Review supported Windows 11 servicing release and third-party antivirus ownership.", "Seven-day noncompliance grace is not an email notification or access policy; review reporting before assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.security.antivirus",
+      "area": "DefenderAntivirus",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10EndpointProtectionConfiguration",
+        "displayName": "LeafIT-WIN-SEC-Antivirus-Corporate",
+        "description": "LeafIT source key: windows.security.antivirus. Owns Defender antivirus real-time, behavior, cloud, download, signature and PUA protection only. No EDR onboarding, exclusions, tamper-protection or assignment changes.",
+        "defenderAllowRealTimeMonitoring": true,
+        "defenderAllowBehaviorMonitoring": true,
+        "defenderAllowCloudProtection": true,
+        "defenderAllowScanDownloads": true,
+        "defenderAllowOnAccessProtection": true,
+        "defenderSignatureUpdateIntervalInHours": 4
+      },
+      "prerequisites": ["Confirm Defender is the selected antivirus owner and review cloud/sample-submission privacy.", "Verify licensing, sensor health and existing security policy before assignment; antivirus configuration is not EDR onboarding."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.security.antivirus.catalog",
+      "area": "DefenderAntivirus",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-AntivirusAdditional-Corporate",
+        "description": "LeafIT source key: windows.security.antivirus.catalog. Owns PUA blocking, safe automatic samples and signature checks before scans. These are not declared on the separate legacy antivirus profile. No exclusions, EDR onboarding, tamper-protection or assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_policy_config_defender_checkforsignaturesbeforerunningscan", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_policy_config_defender_puaprotection", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_policy_config_defender_submitsamplesconsent", "kind": "choice", "value": 1 }
+      ],
+      "prerequisites": ["Verify current catalog metadata and Defender active mode with the separately owned antivirus configuration.", "Review safe-sample privacy and app compatibility before assignment; these controls do not onboard EDR."],
+      "references": ["https://learn.microsoft.com/windows/client-management/mdm/policy-csp-defender", "https://learn.microsoft.com/graph/api/intune-deviceconfigv2-devicemanagementconfigurationpolicy-create?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.security.firewall",
+      "area": "Firewall",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10EndpointProtectionConfiguration",
+        "displayName": "LeafIT-WIN-SEC-Firewall-Corporate",
+        "description": "LeafIT source key: windows.security.firewall. Enables domain, private and public firewall profiles with default inbound block and outbound allow. Does not replace application rules or disable local/GPO rule merging. No assignments.",
+        "firewallProfileDomain": { "firewallEnabled": "allowed", "inboundConnectionsBlocked": true, "outboundConnectionsBlocked": false },
+        "firewallProfilePrivate": { "firewallEnabled": "allowed", "inboundConnectionsBlocked": true, "outboundConnectionsBlocked": false },
+        "firewallProfilePublic": { "firewallEnabled": "allowed", "inboundConnectionsBlocked": true, "outboundConnectionsBlocked": false }
+      },
+      "prerequisites": ["Review application, remote administration, MDM, Defender and Cloud PC connectivity before assignment.", "Add only separately reviewed narrow exceptions; no generic allow-any rules."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-1.0", "https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windowsfirewallnetworkprofile?view=graph-rest-1.0"]
+    },
+    {
+      "key": "windows.compliance.physical",
+      "area": "Compliance",
+      "scenarios": ["CorporateWindows11Physical"],
+      "apiPath": "/beta/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "LeafIT-WIN-COMP-HardwareHealth-Physical",
+        "description": "LeafIT source key: windows.compliance.physical. Additional TPM, Secure Boot and storage-encryption assessment for supported corporate physical PCs only. Excludes Cloud PCs, AVD, Link and personal devices. Does not enable encryption or access enforcement.",
+        "tpmRequired": true,
+        "secureBootEnabled": true,
+        "storageRequireEncryption": true,
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Verify hardware attestation, encryption and recovery escrow on the physical pilot before assignment.", "Do not assign physical hardware tests to service-managed Cloud PCs or virtual hosts."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.security.asr.audit",
+      "area": "AttackSurfaceReduction",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-ASR-Audit",
+        "description": "LeafIT source key: windows.security.asr.audit. Audit-only Office, script, Adobe and credential-stealing ASR evaluation. No exclusions or block promotion. Review licensed reporting, Office and business-application results before separate enforcement approval.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [{
+        "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules",
+        "kind": "group",
+        "children": [
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockallofficeapplicationsfromcreatingchildprocesses", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfromcreatingexecutablecontent", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfrominjectingcodeintootherprocesses", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockwin32apicallsfromofficemacros", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockjavascriptorvbscriptfromlaunchingdownloadedexecutablecontent", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutionofpotentiallyobfuscatedscripts", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockadobereaderfromcreatingchildprocesses", "kind": "choice", "value": "audit" },
+          { "id": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockcredentialstealingfromwindowslocalsecurityauthoritysubsystem", "kind": "choice", "value": "audit" }
+        ]
+      }],
+      "prerequisites": ["Verify Defender active mode, current signatures, exact per-rule OS/application support and entitlement.", "Review Office, scripts, business apps and remote-support audit events; block mode needs a separate approved change."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/defender-endpoint/attack-surface-reduction-rules-reference"]
+    },
+    {
+      "key": "windows.security.networkprotection.audit",
+      "area": "AttackSurfaceReduction",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-NetworkProtection-Audit",
+        "description": "LeafIT source key: windows.security.networkprotection.audit. Network Protection audit only; separate from ASR and Controlled Folder Access. No network blocks or assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [{ "id": "device_vendor_msft_policy_config_defender_enablenetworkprotection", "kind": "choice", "value": 2 }],
+      "prerequisites": ["Verify supported Defender entitlement, active mode and network-protection dependencies.", "Review business connectivity audit evidence before enforcement."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/defender-endpoint/network-protection"]
+    },
+    {
+      "key": "windows.security.folderprotection.audit",
+      "area": "AttackSurfaceReduction",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-ControlledFolderAccess-Audit",
+        "description": "LeafIT source key: windows.security.folderprotection.audit. Controlled Folder Access audit only; does not add protected folders, exclusions or application allowlists. No assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [{ "id": "device_vendor_msft_policy_config_defender_enablecontrolledfolderaccess", "kind": "choice", "value": 2 }],
+      "prerequisites": ["Verify support and entitlement, then test business applications and user-data/profile locations.", "Do not enable blocking or alter FSLogix/profile handling without its own review."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/defender-endpoint/controlled-folders"]
+    },
+    {
+      "key": "windows.security.laps",
+      "area": "LocalAdministratorProtection",
+      "scenarios": ["CorporateWindows11Physical", "Windows365SingleSession"],
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CustomConfiguration",
+        "displayName": "LeafIT-WIN-SEC-LAPS-Entra",
+        "description": "LeafIT source key: windows.security.laps. Entra-backed Windows LAPS: 20 characters, complexity 4, 30 days; reset after eight hours without forced logoff/reboot. Uses the existing built-in administrator SID; does not create/enable accounts, remove administrators or retrieve passwords.",
+        "omaSettings": [
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Entra backup directory", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/BackupDirectory", "value": 1 },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Password age in days", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/PasswordAgeDays", "value": 30 },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Password length", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/PasswordLength", "value": 20 },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Password complexity", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/PasswordComplexity", "value": 4 },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Post-authentication reset delay", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/PostAuthenticationResetDelay", "value": 8 },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Post-authentication password reset only", "omaUri": "./Device/Vendor/MSFT/LAPS/Policies/PostAuthenticationActions", "value": 1 }
+        ]
+      },
+      "prerequisites": ["Enable/review the tenant LAPS feature separately, confirm Entra or hybrid join, supported updates and a usable existing managed local account.", "Verify escrow and audited recovery access separately without exposing passwords; CSP ownership supersedes Windows LAPS GPO settings."],
+      "references": ["https://learn.microsoft.com/windows/client-management/mdm/laps-csp"]
+    },
+    {
+      "key": "windows.security.hardening",
+      "area": "WindowsHardening",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10EndpointProtectionConfiguration",
+        "displayName": "LeafIT-WIN-SEC-Hardening-Corporate",
+        "description": "LeafIT source key: windows.security.hardening. Curated shell SmartScreen and UAC controls only; not a full Microsoft security baseline. Dedicated AV, firewall, ASR, LAPS, account and encryption policies retain their separate ownership. No account removal or assignments.",
+        "smartScreenEnableInShell": true,
+        "smartScreenBlockOverrideForFiles": true,
+        "localSecurityOptionsUseAdminApprovalModeForAdministrators": true,
+        "localSecurityOptionsAdministratorElevationPromptBehavior": "promptForConsentOnTheSecureDesktop",
+        "localSecurityOptionsStandardUserElevationPromptBehavior": "promptForCredentialsOnTheSecureDesktop"
+      },
+      "prerequisites": ["Compare this curated subset with the current tested Windows baseline and existing GPO before assignment.", "Verify administrator recovery, business installers, remote support and signed application behavior; do not overlay whole baselines."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/intune/intune-service/protect/security-baselines"]
+    },
+    {
+      "key": "windows.security.credentialguard",
+      "area": "AccountProtection",
+      "scenarios": ["CorporateWindows11Physical"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10EndpointProtectionConfiguration",
+        "displayName": "LeafIT-WIN-SEC-CredentialGuard-Physical",
+        "description": "LeafIT source key: windows.security.credentialguard. VBS and Credential Guard without UEFI lock for supported physical corporate Windows only. Excludes Cloud PCs, AVD, Link and personal devices; no restart or assignment is performed.",
+        "deviceGuardEnableVirtualizationBasedSecurity": true,
+        "deviceGuardSecureBootWithDMA": "withoutDMA",
+        "deviceGuardLocalSystemAuthorityCredentialGuardSettings": "enableWithoutUEFILock"
+      },
+      "prerequisites": ["Verify OS entitlement, virtualization, Secure Boot, drivers, authentication compatibility and restart/recovery on the selected physical pilot.", "Do not impose physical VBS or Credential Guard assumptions on virtual or appliance workloads."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10endpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/windows/security/identity-protection/credential-guard/"]
+    },
+    {
+      "key": "windows.updates.quality.pilot",
+      "area": "WindowsUpdates",
+      "scenarios": ["CorporateWindows11SingleSessionPilot", "Windows365SingleSessionPilot"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windowsUpdateForBusinessConfiguration",
+        "displayName": "LeafIT-WIN-UPD-Quality-Pilot",
+        "description": "LeafIT source key: windows.updates.quality.pilot. Native update authority for explicitly selected single-session pilot devices only. Excludes AVD multi-session, Link, Autopatch-managed and personal devices. No pause, rollback, forced restart action or assignments.",
+        "automaticUpdateMode": "autoInstallAtMaintenanceTime",
+        "qualityUpdatesDeferralPeriodInDays": 0,
+        "featureUpdatesDeferralPeriodInDays": 0,
+        "driversExcluded": true,
+        "microsoftUpdateServiceAllowed": true,
+        "deadlineForQualityUpdatesInDays": 2,
+        "deadlineForFeatureUpdatesInDays": 14,
+        "deadlineGracePeriodInDays": 2,
+        "postponeRebootUntilAfterDeadline": false,
+        "updateNotificationLevel": "defaultNotifications",
+        "featureUpdatesRollbackWindowInDays": 10
+      },
+      "prerequisites": ["Approve disjoint pilot/broad membership, native update ownership, servicing release and end-user reboot experience.", "Drivers/firmware are excluded pending their own hardware review; retain safeguard holds and test recovery."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windowsupdateforbusinessconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.updates.quality.broad",
+      "area": "WindowsUpdates",
+      "scenarios": ["CorporateWindows11SingleSessionBroad", "Windows365SingleSessionBroad"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windowsUpdateForBusinessConfiguration",
+        "displayName": "LeafIT-WIN-UPD-Quality-Broad",
+        "description": "LeafIT source key: windows.updates.quality.broad. Native update authority for explicitly selected single-session broad devices after pilot acceptance. Excludes pilot, AVD multi-session, Link, Autopatch-managed and personal devices. No assignments or direct restart actions.",
+        "automaticUpdateMode": "autoInstallAtMaintenanceTime",
+        "qualityUpdatesDeferralPeriodInDays": 7,
+        "featureUpdatesDeferralPeriodInDays": 0,
+        "driversExcluded": true,
+        "microsoftUpdateServiceAllowed": true,
+        "deadlineForQualityUpdatesInDays": 7,
+        "deadlineForFeatureUpdatesInDays": 14,
+        "deadlineGracePeriodInDays": 2,
+        "postponeRebootUntilAfterDeadline": false,
+        "updateNotificationLevel": "defaultNotifications",
+        "featureUpdatesRollbackWindowInDays": 10
+      },
+      "prerequisites": ["Require pilot acceptance and disjoint membership; never combine with Autopatch or another update authority.", "Confirm deadlines, restart notifications, supported feature targeting and recovery before assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windowsupdateforbusinessconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "macos.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/v1.0/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.macOSCompliancePolicy",
+        "displayName": "LeafIT-MAC-COMP-DeviceHealth-Corporate",
+        "description": "LeafIT source key: macos.compliance.health. Corporate Mac assessment: supported OS floor, password, SIP, firewall and storage encryption. No Windows settings, access enforcement, enrollment or assignments.",
+        "osMinimumVersion": "15.0",
+        "passwordRequired": true,
+        "passwordMinimumLength": 12,
+        "systemIntegrityProtectionEnabled": true,
+        "firewallEnabled": true,
+        "storageRequireEncryption": true,
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Verify current Apple/Intune supported releases and OEM patch servicing; the OS floor is not a patch-compliance guarantee.", "Confirm corporate enrollment, FileVault recovery escrow, secure-token ownership and reporting before assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-macoscompliancepolicy?view=graph-rest-1.0"]
+    },
+    {
+      "key": "macos.security.password",
+      "area": "AccountProtection",
+      "scope": "Device",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-MAC-SEC-AccountProtection-Corporate",
+        "description": "LeafIT source key: macos.security.password. Corporate Mac password and screen-lock configuration only. No periodic password expiration, local-admin removal, device wipe or assignments.",
+        "platforms": "macOS",
+        "technologies": "mdm"
+      },
+      "settings": [{
+        "id": "com.apple.mobiledevice.passwordpolicy_com.apple.mobiledevice.passwordpolicy",
+        "kind": "group",
+        "children": [
+          { "id": "com.apple.mobiledevice.passwordpolicy_forcepin", "kind": "choice", "value": "true" },
+          { "id": "com.apple.mobiledevice.passwordpolicy_allowsimple", "kind": "choice", "value": "false" },
+          { "id": "com.apple.mobiledevice.passwordpolicy_requirealphanumeric", "kind": "choice", "value": "true" },
+          { "id": "com.apple.mobiledevice.passwordpolicy_minlength", "kind": "integer", "value": 12 },
+          { "id": "com.apple.mobiledevice.passwordpolicy_maxgraceperiod", "kind": "integer", "value": 5 },
+          { "id": "com.apple.mobiledevice.passwordpolicy_maxinactivity", "kind": "integer", "value": 15 }
+        ]
+      }],
+      "prerequisites": ["Test account, Platform SSO, accessibility and recovery compatibility on a corporate Mac.", "Review existing account/password owners before assignment; do not impose this on personal Macs."],
+      "references": ["https://developer.apple.com/documentation/devicemanagement/passcode", "https://learn.microsoft.com/graph/api/intune-deviceconfigv2-devicemanagementconfigurationpolicy-create?view=graph-rest-beta"]
+    },
+    {
+      "key": "macos.security.firewall",
+      "area": "Firewall",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.macOSEndpointProtectionConfiguration",
+        "displayName": "LeafIT-MAC-SEC-Firewall-Corporate",
+        "description": "LeafIT source key: macos.security.firewall. Enables macOS firewall and stealth mode without blocking all incoming connections or replacing application exceptions. No assignments.",
+        "firewallEnabled": true,
+        "firewallEnableStealthMode": true,
+        "firewallBlockAllIncoming": false
+      },
+      "prerequisites": ["Review native remote administration, sharing and business-app connectivity before assignment.", "Do not substitute Windows firewall profiles or broad application allowlists."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-macosendpointprotectionconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "macos.security.gatekeeper",
+      "area": "WindowsHardening",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.macOSEndpointProtectionConfiguration",
+        "displayName": "LeafIT-MAC-SEC-Gatekeeper-Corporate",
+        "description": "LeafIT source key: macos.security.gatekeeper. Restricts execution to App Store and identified developers, with Gatekeeper override blocked. No app allowlists, enrollment or assignments.",
+        "gatekeeperAllowedAppSource": "macAppStoreAndIdentifiedDevelopers",
+        "gatekeeperBlockOverride": true
+      },
+      "prerequisites": ["Review signed/notarized business apps, support tooling and a recovery procedure before assignment.", "Do not permit arbitrary downloaded software to bypass Gatekeeper."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-macosendpointprotectionconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "macos.security.antivirus",
+      "area": "DefenderAntivirus",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.macOSEndpointProtectionConfiguration",
+        "displayName": "LeafIT-MAC-SEC-Antivirus-Corporate",
+        "description": "LeafIT source key: macos.security.antivirus. Enables Defender real-time and cloud antivirus after separately approved native installation and permissions. No onboarding content, sensor acceptance, exclusions or assignments are implied.",
+        "advancedThreatProtectionRealTime": "enabled",
+        "advancedThreatProtectionCloudDelivered": "enabled"
+      },
+      "prerequisites": ["Verify supported Defender licensing, native installation, system/network extensions and full-disk-access permissions.", "Resolve current-target onboarding separately; verify sensor health and existing security ownership before assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-macosendpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/defender-endpoint/mac-install-with-intune"]
+    },
+    {
+      "key": "macos.security.filevault",
+      "area": "DiskEncryption",
+      "scenarios": ["CorporateMacOS"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.macOSEndpointProtectionConfiguration",
+        "displayName": "LeafIT-MAC-SEC-FileVault-Corporate",
+        "description": "LeafIT source key: macos.security.filevault. FileVault with personal recovery key, deferred enablement and recovery-access review. No recovery key retrieval, institutional certificate, enrollment or assignments.",
+        "fileVaultEnabled": true,
+        "fileVaultSelectedRecoveryKeyTypes": "personalRecoveryKey",
+        "fileVaultPersonalRecoveryKeyHelpMessage": "Contact your organization's IT administrator for the approved device recovery procedure.",
+        "fileVaultAllowDeferralUntilSignOut": true,
+        "fileVaultNumberOfTimesUserCanIgnore": 3,
+        "fileVaultPersonalRecoveryKeyRotationInMonths": 6
+      },
+      "prerequisites": ["Prove Intune recovery escrow and authorized recovery access before broad enforcement; do not expose key values.", "Verify secure token/bootstrap token, existing encryption, deferred prompts and recovery on the actual corporate Mac pilot."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-macosendpointprotectionconfiguration?view=graph-rest-beta", "https://learn.microsoft.com/intune/intune-service/protect/encrypt-devices-filevault"]
+    },
+    {
+      "key": "ios.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["CorporateIOSIPadOS"],
+      "apiPath": "/v1.0/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.iosCompliancePolicy",
+        "displayName": "LeafIT-IOS-COMP-DeviceHealth-Corporate",
+        "description": "LeafIT source key: ios.compliance.health. Corporate iOS/iPadOS OS, passcode and jailbreak assessment. No personal-device enrollment, MTD dependency, access enforcement or assignments.",
+        "osMinimumVersion": "18.0",
+        "passcodeRequired": true,
+        "passcodeBlockSimple": true,
+        "passcodeMinimumLength": 6,
+        "securityBlockJailbrokenDevices": true,
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Verify current Apple/Intune servicing, corporate enrollment mode and Apple MDM certificate/token bootstrap.", "Use app protection only for personal mobile; review reporting and grace before any access enforcement."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-ioscompliancepolicy?view=graph-rest-1.0"]
+    },
+    {
+      "key": "ios.security.configuration",
+      "area": "AccountProtection",
+      "scenarios": ["CorporateIOSIPadOS"],
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.iosGeneralDeviceConfiguration",
+        "displayName": "LeafIT-IOS-SEC-DeviceProtection-Corporate",
+        "description": "LeafIT source key: ios.security.configuration. Corporate passcode, managed-document and TLS protections. No wipe threshold, device-wide app blocking, personal-device management or assignments.",
+        "passcodeRequired": true,
+        "passcodeBlockSimple": true,
+        "passcodeMinimumLength": 6,
+        "passcodeRequiredType": "numeric",
+        "passcodeMinutesOfInactivityBeforeScreenTimeout": 5,
+        "passcodeMinutesOfInactivityBeforeLock": 0,
+        "certificatesBlockUntrustedTlsCertificates": true,
+        "documentsBlockManagedDocumentsInUnmanagedApps": true,
+        "iCloudBlockManagedAppsSync": true
+      },
+      "prerequisites": ["Verify corporate supervision/enrollment and exact setting support; preserve emergency recovery and accessibility.", "Test approved managed apps and data flow; never assign corporate device restrictions to mobile BYOD."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-iosgeneraldeviceconfiguration?view=graph-rest-1.0"]
+    },
+    {
+      "key": "android.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["CorporateAndroidEnterpriseFullyManaged"],
+      "apiPath": "/beta/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.androidDeviceOwnerCompliancePolicy",
+        "displayName": "LeafIT-ANDROID-COMP-DeviceHealth-FullyManaged",
+        "description": "LeafIT source key: android.compliance.health. Fully managed corporate Android OS, password, encryption, root and Intune-app integrity assessment. No SafetyNet dependency, personal-device enrollment or assignments.",
+        "osMinimumVersion": "14.0",
+        "passwordRequired": true,
+        "passwordMinimumLength": 6,
+        "passwordRequiredType": "numericComplex",
+        "storageRequireEncryption": true,
+        "securityBlockJailbrokenDevices": true,
+        "securityRequireIntuneAppIntegrity": true,
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Verify Managed Google Play binding, supported OEM/OS security servicing and fully managed enrollment mode.", "COPE, dedicated devices and AOSP need separate mode-specific settings; personal Android remains MAM-only."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-androiddeviceownercompliancepolicy?view=graph-rest-beta"]
+    },
+    {
+      "key": "android.security.configuration",
+      "area": "AccountProtection",
+      "scenarios": ["CorporateAndroidEnterpriseFullyManaged"],
+      "apiPath": "/beta/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.androidDeviceOwnerGeneralDeviceConfiguration",
+        "displayName": "LeafIT-ANDROID-SEC-DeviceProtection-FullyManaged",
+        "description": "LeafIT source key: android.security.configuration. Fully managed corporate Android password, Verify Apps and runtime-permission prompts. No reset threshold, personal-profile restrictions, location collection, kiosk or assignments.",
+        "enrollmentProfile": "fullyManaged",
+        "passwordRequiredType": "numericComplex",
+        "passwordMinimumLength": 6,
+        "passwordMinutesOfInactivityBeforeScreenTimeout": 5,
+        "securityRequireVerifyApps": true,
+        "appsDefaultPermissionPolicy": "prompt"
+      },
+      "prerequisites": ["Confirm the exact fully managed Android Enterprise enrollment and supported OEM behavior.", "Test app prompts, business data, updates and recovery; do not substitute this profile for COPE/dedicated/AOSP or BYOD management."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-androiddeviceownergeneraldeviceconfiguration?view=graph-rest-beta"]
+    },
+    {
+      "key": "avdms.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["AvdMultiSession"],
+      "apiPath": "/v1.0/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "LeafIT-AVDMS-COMP-OperatingSystem-Corporate",
+        "description": "LeafIT source key: avdms.compliance.health. Separate multi-session Windows OS-version assessment only. No single-session Windows Security Center, physical disk, TPM or Hello requirements. Nerdio retains host/image management ownership. No assignments.",
+        "osMinimumVersion": "10.0.26200.0",
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Verify current Intune multi-session compliance support, join/enrollment and the selected serviced host image.", "Do not attach ordinary update rings, physical disk settings or the branding app to multi-session hosts; resolve Defender risk separately."],
+      "references": ["https://learn.microsoft.com/intune/solutions/azure-virtual-desktop-multi-session", "https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-windows10compliancepolicy?view=graph-rest-1.0"]
+    },
+    {
+      "key": "windows.configuration.edge",
+      "area": "EdgeAndOffice",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-CFG-EdgeProtection-Corporate",
+        "description": "LeafIT source key: windows.configuration.edge. Chromium Edge SmartScreen and prevention of malicious-site/download warning bypass only. No browser-default, extension, allowlist, search-engine or assignment changes.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_policy_config_microsoft_edge~policy~microsoft_edge~smartscreen_smartscreenenabled", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_policy_config_microsoft_edge~policy~microsoft_edge~smartscreen_preventsmartscreenpromptoverride", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_policy_config_microsoft_edge~policy~microsoft_edge~smartscreen_preventsmartscreenpromptoverrideforfiles", "kind": "choice", "value": 1 }
+      ],
+      "prerequisites": ["Resolve each exact setting definition and option from the current target catalog before preview/apply.", "Test current Edge, business sites and downloads on the corporate pilot; no legacy Edge settings are substituted."],
+      "references": ["https://learn.microsoft.com/deployedge/microsoft-edge-policies#smartscreenenabled", "https://learn.microsoft.com/graph/api/intune-deviceconfigv2-devicemanagementconfigurationpolicy-create?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.configuration.office",
+      "area": "EdgeAndOffice",
+      "scope": "User",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-CFG-OfficeInternetMacros-Corporate",
+        "description": "LeafIT source key: windows.configuration.office. User-scoped internet-origin macro blocking for Word, Excel, PowerPoint and Access only. No blanket macro disable, trusted-location additions, Office installation, activation or assignments. Modern authentication stays with supported client/service defaults.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "user_vendor_msft_policy_config_word16v2~policy~l_microsoftofficeword~l_wordoptions~l_security~l_trustcenter_l_blockmacroexecutionfrominternet", "kind": "choice", "value": 1 },
+        { "id": "user_vendor_msft_policy_config_excel16v2~policy~l_microsoftofficeexcel~l_exceloptions~l_security~l_trustcenter_l_blockmacroexecutionfrominternet", "kind": "choice", "value": 1 },
+        { "id": "user_vendor_msft_policy_config_ppt16v2~policy~l_microsoftofficepowerpoint~l_powerpointoptions~l_security~l_trustcenter_l_blockmacroexecutionfrominternet", "kind": "choice", "value": 1 },
+        { "id": "user_vendor_msft_policy_config_access16v2~policy~l_microsoftofficeaccess~l_applicationsettings~l_security~l_trustcenter_l_blockmacroexecutionfrominternet", "kind": "choice", "value": 1 }
+      ],
+      "prerequisites": ["Resolve exact current catalog definitions; confirm supported Office edition, licensing and installed applications.", "Use separately approved user targeting constrained to corporate supported devices and test signed business macro workflows; service authentication policies are not Intune settings."],
+      "references": ["https://learn.microsoft.com/deployoffice/security/internet-macros-blocked", "https://learn.microsoft.com/graph/api/intune-deviceconfigv2-devicemanagementconfigurationpolicy-create?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.configuration.onedrive.device",
+      "area": "OneDrive",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-CFG-OneDrive-Corporate",
+        "description": "LeafIT source key: windows.configuration.onedrive.device. OneDrive Files On-Demand and supported silent business sign-in only. No Known Folder Move, tenant allowlist, personal-data migration, FSLogix changes or assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_policy_config_onedrivengscv2~policy~onedrivengsc_filesondemandenabled", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_policy_config_onedrivengscv2~policy~onedrivengsc_silentaccountconfig", "kind": "choice", "value": 1 }
+      ],
+      "prerequisites": ["Verify current OneDrive client, Entra join/SSO, license, data location, disk and sign-in behavior.", "Exclude multi-session/profile-container scenarios until their separate design is accepted; no automatic Known Folder Move."],
+      "references": ["https://learn.microsoft.com/sharepoint/use-group-policy", "https://learn.microsoft.com/graph/api/intune-deviceconfigv2-devicemanagementconfigurationpolicy-create?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.configuration.onedrive.user",
+      "area": "OneDrive",
+      "scope": "User",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-CFG-OneDrivePersonalSync-Corporate",
+        "description": "LeafIT source key: windows.configuration.onedrive.user. User-scoped restriction on personal OneDrive synchronization on separately targeted corporate devices only. Does not delete or migrate personal files and must not target personal devices. No assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [{ "id": "user_vendor_msft_policy_config_onedrivengscv2~policy~onedrivengsc_disablepersonalsync", "kind": "choice", "value": 1 }],
+      "prerequisites": ["Review existing personal sync impact and communicate the corporate-device restriction before assignment.", "Use separately reviewed user groups and corporate ownership/workload filters; app compatibility is not ownership targeting."],
+      "references": ["https://learn.microsoft.com/sharepoint/use-group-policy"]
+    },
+    {
+      "key": "windows.security.bitlocker",
+      "area": "DiskEncryption",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11Physical"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-BitLocker-Physical",
+        "description": "LeafIT source key: windows.security.bitlocker. Physical-device BitLocker requirement and Entra/hybrid recovery-password rotation only. Excludes Cloud PCs, AVD, Link and personal devices. Does not configure AD DS escrow, suppress third-party encryption warnings or retrieve recovery keys. No assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_bitlocker_requiredeviceencryption", "kind": "choice", "value": 1 },
+        { "id": "device_vendor_msft_bitlocker_configurerecoverypasswordrotation", "kind": "choice", "value": 2 }
+      ],
+      "prerequisites": ["Before enforcement, verify supported hardware/OS, existing encryption, Entra recovery escrow and authorized recovery access without reading key values.", "The profile alone does not prove escrow or silent standard-user encryption; perform approved pilot encryption and recovery acceptance before broad assignment."],
+      "references": ["https://learn.microsoft.com/windows/client-management/mdm/bitlocker-csp", "https://learn.microsoft.com/intune/intune-service/protect/encrypt-devices"]
+    },
+    {
+      "key": "windows.security.hello",
+      "area": "AccountProtection",
+      "scenarios": ["CorporateWindows11Physical"],
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CustomConfiguration",
+        "displayName": "LeafIT-WIN-SEC-WindowsHello-Physical",
+        "description": "LeafIT source key: windows.security.hello. Device-scoped Windows Hello for Business with TPM and minimum six-character PIN for supported physical corporate devices. Does not change tenant enrollment defaults, trust model, MFA, credential recovery or assignments.",
+        "omaSettings": [
+          { "@odata.type": "#microsoft.graph.omaSettingBoolean", "displayName": "Use Windows Hello for Business", "omaUri": "./Device/Vendor/MSFT/PassportForWork/{tenantId}/Policies/UsePassportForWork", "value": true },
+          { "@odata.type": "#microsoft.graph.omaSettingBoolean", "displayName": "Require TPM security device", "omaUri": "./Device/Vendor/MSFT/PassportForWork/{tenantId}/Policies/RequireSecurityDevice", "value": true },
+          { "@odata.type": "#microsoft.graph.omaSettingInteger", "displayName": "Minimum PIN length", "omaUri": "./Device/Vendor/MSFT/PassportForWork/{tenantId}/Policies/PINComplexity/MinimumPINLength", "value": 6 }
+        ]
+      },
+      "prerequisites": ["Agree Entra/hybrid authentication and Hello trust model, MFA, TPM, enrollment and recovery before any assignment.", "Do not reuse for Cloud PC/AVD/Link sign-in or enable an untested tenant-wide Hello requirement."],
+      "references": ["https://learn.microsoft.com/windows/client-management/mdm/passportforwork-csp"]
+    },
+    {
+      "key": "windows.updates.feature",
+      "area": "WindowsUpdates",
+      "scope": "Device",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-UPD-FeatureRelease-Corporate",
+        "description": "LeafIT source key: windows.updates.feature. Native Windows Update target Windows 11 25H2, with safeguard holds retained. No Autopatch/feature-profile overlap, unsupported downgrade, immediate upgrade or assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_policy_config_update_productversion", "kind": "string", "value": "Windows 11" },
+        { "id": "device_vendor_msft_policy_config_update_targetreleaseversion", "kind": "string", "value": "25H2" }
+      ],
+      "prerequisites": ["Verify current release servicing, edition, compatibility, available capacity and native update authority; never combine with a competing feature-update policy.", "Test pilot installation, rollback and reboot experience before separately assigning broader devices."],
+      "references": ["https://learn.microsoft.com/windows/client-management/mdm/policy-csp-update#targetreleaseversion", "https://learn.microsoft.com/windows/release-health/windows11-release-information"]
+    },
+    {
+      "key": "avdms.updates.quality",
+      "area": "WindowsUpdates",
+      "scope": "Device",
+      "scenarios": ["AvdMultiSession"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-AVDMS-UPD-Quality-Corporate",
+        "description": "LeafIT source key: avdms.updates.quality. Supported multi-session Settings Catalog quality-update subset only. No normal update-ring template, feature targeting, pause or direct restart action. Nerdio retains image/host maintenance ownership; reconcile maintenance before assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [
+        { "id": "device_vendor_msft_policy_config_update_deferqualityupdatesperiodindays", "kind": "integer", "value": 7 },
+        { "id": "device_vendor_msft_policy_config_update_configuredeadlineforqualityupdates", "kind": "integer", "value": 7 },
+        { "id": "device_vendor_msft_policy_config_update_configuredeadlinegraceperiod", "kind": "integer", "value": 2 }
+      ],
+      "prerequisites": ["Verify each current catalog setting supports Enterprise multi-session and device scope.", "Agree Intune quality-update authority with Nerdio image/host maintenance and session drain/reboot behavior before assignment."],
+      "references": ["https://learn.microsoft.com/intune/solutions/azure-virtual-desktop-multi-session#windows-update-client-policies"]
+    },
+    {
+      "key": "link.compliance.health",
+      "area": "Compliance",
+      "scenarios": ["Windows365Link"],
+      "apiPath": "/v1.0/deviceManagement/deviceCompliancePolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "LeafIT-LINK-COMP-DeviceHealth-Corporate",
+        "description": "LeafIT source key: link.compliance.health. Windows CPC Device Health assessment only: BitLocker, Secure Boot and code integrity are built-in mandatory Link protections. No desktop antivirus, local apps/scripts, Autopilot, OS-version compliance or assignments.",
+        "bitLockerEnabled": true,
+        "secureBootEnabled": true,
+        "codeIntegrityEnabled": true,
+        "scheduledActionsForRule": [{ "scheduledActionConfigurations": [{ "actionType": "block", "gracePeriodHours": 168 }] }]
+      },
+      "prerequisites": ["Use explicit Windows CPC/corporate Link targeting; a description or app requirement is not a filter.", "Verify Link is awake and reporting Device Health; onboard the supported EDR sensor separately without desktop malware policy."],
+      "references": ["https://learn.microsoft.com/windows-365/link/device-management-overview"]
+    },
+    {
+      "key": "windows.security.edr",
+      "area": "DefenderEDR",
+      "scope": "Device",
+      "deploymentGate": "CurrentTargetDefenderConnectorAndSecretSafeReadback",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession", "AvdMultiSession", "Windows365Link"],
+      "apiPath": "/beta/deviceManagement/configurationPolicies",
+      "payload": {
+        "@odata.type": "#microsoft.graph.deviceManagementConfigurationPolicy",
+        "name": "LeafIT-WIN-SEC-DefenderOnboarding-Connector",
+        "description": "LeafIT source key: windows.security.edr. Prepared current-target connector-based onboarding selection only. Requires separately verified connector, supported workload, entitlement and secret-safe readback. Never replays an old onboarding blob; no onboarding package download or assignments.",
+        "platforms": "windows10",
+        "technologies": "mdm"
+      },
+      "settings": [{ "id": "device_vendor_msft_windowsadvancedthreatprotection_configurationtype", "kind": "choice", "value": "autofromconnector" }],
+      "prerequisites": ["Verify the current-target Intune/Defender connector and minimum qualifying EDR entitlement; Defender for Endpoint Plan 1 alone is not full EDR.", "Resolve a supported secret-safe connector readback in a policy-approved execution environment, then prove sensor/service health on each actual workload; this source is not deployable while the gate remains."],
+      "references": ["https://learn.microsoft.com/intune/intune-service/protect/advanced-threat-protection-configure", "https://learn.microsoft.com/defender-endpoint/configure-endpoints-mdm"]
+    },
+    {
+      "key": "ios.mam.protection",
+      "area": "AppProtection",
+      "scenarios": ["PersonalIOSIPadOSMAMOnly"],
+      "apiPath": "/beta/deviceAppManagement/iosManagedAppProtections",
+      "payload": {
+        "@odata.type": "#microsoft.graph.iosManagedAppProtection",
+        "displayName": "LeafIT-IOS-MAM-CorporateData-BYOD",
+        "description": "LeafIT source key: ios.mam.protection. Unmanaged-only core Microsoft app protection. App PIN, encryption and corporate-data egress restrictions; no device enrollment, wallpaper, device-wide passcode, device wipe or assignments. Review all service conditional-launch defaults before assignment.",
+        "targetedAppManagementLevels": "unmanaged",
+        "appGroupType": "allCoreMicrosoftApps",
+        "pinRequired": true,
+        "simplePinBlocked": true,
+        "minimumPinLength": 6,
+        "pinCharacterSet": "numeric",
+        "maximumPinRetries": 5,
+        "appActionIfMaximumPinRetriesExceeded": "block",
+        "organizationalCredentialsRequired": true,
+        "periodOfflineBeforeAccessCheck": "PT12H",
+        "periodOnlineBeforeAccessCheck": "PT30M",
+        "allowedInboundDataTransferSources": "allApps",
+        "allowedOutboundDataTransferDestinations": "managedApps",
+        "allowedOutboundClipboardSharingLevel": "managedAppsWithPasteIn",
+        "dataBackupBlocked": true,
+        "saveAsBlocked": true,
+        "allowedDataStorageLocations": ["oneDriveForBusiness", "sharePoint"],
+        "managedBrowserToOpenLinksRequired": true,
+        "managedBrowser": "microsoftEdge",
+        "appDataEncryptionType": "whenDeviceLocked",
+        "minimumRequiredOsVersion": "18.0"
+      },
+      "prerequisites": ["Verify user Intune/MAM entitlement, current app SDK/OS support, core app selection, app-broker registration and private-data separation without MDM enrollment.", "Review conditional-launch/offline-wipe defaults and existing MAM overlap; test corporate-only data controls on real BYOD before user assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-mam-iosmanagedappprotection?view=graph-rest-beta", "https://learn.microsoft.com/graph/api/resources/intune-mam-targetedmanagedappprotection?view=graph-rest-beta"]
+    },
+    {
+      "key": "android.mam.protection",
+      "area": "AppProtection",
+      "scenarios": ["PersonalAndroidMAMOnly"],
+      "apiPath": "/beta/deviceAppManagement/androidManagedAppProtections",
+      "payload": {
+        "@odata.type": "#microsoft.graph.androidManagedAppProtection",
+        "displayName": "LeafIT-ANDROID-MAM-CorporateData-BYOD",
+        "description": "LeafIT source key: android.mam.protection. Unmanaged-only core Microsoft app protection. App PIN, encryption and corporate-data egress restrictions; no work-profile enrollment, wallpaper, personal-profile controls, device wipe or assignments. Review all service conditional-launch defaults before assignment.",
+        "targetedAppManagementLevels": "unmanaged",
+        "appGroupType": "allCoreMicrosoftApps",
+        "pinRequired": true,
+        "simplePinBlocked": true,
+        "minimumPinLength": 6,
+        "pinCharacterSet": "numeric",
+        "maximumPinRetries": 5,
+        "appActionIfMaximumPinRetriesExceeded": "block",
+        "organizationalCredentialsRequired": true,
+        "periodOfflineBeforeAccessCheck": "PT12H",
+        "periodOnlineBeforeAccessCheck": "PT30M",
+        "allowedInboundDataTransferSources": "allApps",
+        "allowedOutboundDataTransferDestinations": "managedApps",
+        "allowedOutboundClipboardSharingLevel": "managedAppsWithPasteIn",
+        "dataBackupBlocked": true,
+        "saveAsBlocked": true,
+        "allowedDataStorageLocations": ["oneDriveForBusiness", "sharePoint"],
+        "managedBrowserToOpenLinksRequired": true,
+        "managedBrowser": "microsoftEdge",
+        "encryptAppData": true,
+        "disableAppEncryptionIfDeviceEncryptionIsEnabled": false,
+        "minimumRequiredOsVersion": "14.0"
+      },
+      "prerequisites": ["Verify user Intune/MAM entitlement, supported OEM/OS/app SDK, core Microsoft apps and required broker without creating a work profile.", "Review service conditional-launch defaults and existing MAM overlap; verify data separation and actual Android app encryption before assignment."],
+      "references": ["https://learn.microsoft.com/graph/api/resources/intune-mam-androidmanagedappprotection?view=graph-rest-beta", "https://learn.microsoft.com/graph/api/resources/intune-mam-targetedmanagedappprotection?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.apps.companyportal",
+      "area": "RequiredApps",
+      "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+      "apiPath": "/beta/deviceAppManagement/mobileApps",
+      "payload": {
+        "@odata.type": "#microsoft.graph.winGetApp",
+        "displayName": "LeafIT-WIN-APP-CompanyPortal-Corporate",
+        "description": "LeafIT source key: windows.apps.companyportal. Microsoft Store Company Portal metadata for eligible corporate single-session Windows devices. Microsoft owns application binaries; LeafIT owns this unassigned delivery definition only. Excludes Link, AVD multi-session and personal devices. No assignments or package upload.",
+        "publisher": "Microsoft Corporation",
+        "packageIdentifier": "9WZDNCRFJ3PZ",
+        "installExperience": { "runAsAccount": "system" }
+      },
+      "prerequisites": ["Verify current Microsoft Store product identity, supported system install context, Store/WinGet access and actual publication before assignment.", "Use explicit eligible corporate device targeting; Company Portal customization remains with the existing branding owner."],
+      "references": ["https://apps.microsoft.com/detail/9wzdncrfj3pz", "https://learn.microsoft.com/graph/api/resources/intune-apps-wingetapp?view=graph-rest-beta"]
+    },
+    {
+      "key": "windows.apps.windowsapp",
+      "area": "RequiredApps",
+      "scenarios": ["CorporateWindows11Physical"],
+      "apiPath": "/beta/deviceAppManagement/mobileApps",
+      "payload": {
+        "@odata.type": "#microsoft.graph.winGetApp",
+        "displayName": "LeafIT-WIN-APP-WindowsApp-Corporate",
+        "description": "LeafIT source key: windows.apps.windowsapp. Microsoft Store Windows App client metadata for selected corporate physical Windows endpoints. No Cloud PC/AVD host installation, Link local app, personal device targeting, subscription creation or assignments. Microsoft owns binaries; no package upload.",
+        "publisher": "Microsoft Corporation",
+        "packageIdentifier": "9N1F85V9T8BN",
+        "installExperience": { "runAsAccount": "system" }
+      },
+      "prerequisites": ["Verify current Store product identity, supported system install context, publication, Windows version and network prerequisites.", "Cloud PC/AVD service entitlements and feed sign-in are separate; verify real client connections before broader assignment."],
+      "references": ["https://apps.microsoft.com/detail/9n1f85v9t8bn", "https://learn.microsoft.com/windows-app/overview", "https://learn.microsoft.com/graph/api/resources/intune-apps-wingetapp?view=graph-rest-beta"]
+    }
+  ]
+}

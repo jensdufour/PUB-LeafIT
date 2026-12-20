@@ -18,6 +18,11 @@
     "appServiceAuthenticationEnabled": false,
     "customDomainLabel": "nerdio"
   },
+  "operations": {
+    "alwaysOn": true,
+    "provisionWebJob": "provision",
+    "taskAutomationEnabled": true
+  },
   "hardening": {
     "scriptedAction": "Enable Private Endpoints",
     "azureRunbookExecutionMode": "Inline Script",
@@ -29,6 +34,17 @@
     "ftpEnabled": false,
     "sqlAuthentication": "Entra-only",
     "peerAllLinkedNetworks": false
+  },
+  "sqlAuditing": {
+    "destination": "LogAnalytics",
+    "diagnosticSettingName": "leafit-sql-audit",
+    "actionGroups": [
+      "BATCH_COMPLETED_GROUP",
+      "SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP",
+      "FAILED_DATABASE_AUTHENTICATION_GROUP"
+    ],
+    "table": "SQLSecurityAuditEvents",
+    "retentionDays": 365
   },
   "cost": {
     "acceptGovernanceDownsizing": true,

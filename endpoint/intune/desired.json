@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "preparationState": "DraftUnassigned",
+  "assignments": [],
+  "brandPackage": {
+    "key": "windows.branding.assets",
+    "name": "LeafIT-WIN-APP-BrandAssets-Corporate",
+    "version": "1.0.0",
+    "entryPoint": "endpoint/intune/branding/BrandAssets.ps1",
+    "installBehavior": "System",
+    "installCommand": "BrandAssets.cmd -Mode Install",
+    "uninstallCommand": "BrandAssets.cmd -Mode Uninstall",
+    "minimumSupportedWindowsRelease": "Windows11_24H2",
+    "applicableArchitectures": "x64",
+    "detectionScript": "BrandAssets.ps1",
+    "runDetectionAs32Bit": false,
+    "detectionContract": "Upload the staged script without arguments: exit 0 with stdout means installed; exit 1 with no stdout/stderr means not detected.",
+    "assignments": []
+  },
+  "policies": [
+    {
+      "key": "windows.branding.corporate",
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "applicability": {
+        "scope": "Device",
+        "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+        "editions": ["Enterprise", "Education"],
+        "excludedScenarios": ["Windows365Link", "AvdMultiSession", "PersonalWindows", "WindowsServer", "ProWithoutApprovedSpecialMode"]
+      },
+      "asset": {
+        "source": "branding/exports/windows/wallpaper.png",
+        "sha256": "4f8227bb63865e8bfc16723c6ac63dc24b8251e18fa05228eeef19aee0140ea1",
+        "destinationPath": "C:\\ProgramData\\LeafIT\\Branding\\wallpaper.png"
+      },
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CustomConfiguration",
+        "displayName": "LeafIT-WIN-CFG-Personalization-Corporate",
+        "description": "LeafIT source key: windows.branding.corporate. Owns DesktopImageUrl only. Corporate Windows 11 Enterprise/Education single-session, including eligible Cloud PCs. Excludes Link, multi-session and personal devices. Requires verified local artwork installation before separately approved device targeting.",
+        "omaSettings": [
+          {
+            "@odata.type": "#microsoft.graph.omaSettingString",
+            "displayName": "Corporate desktop image",
+            "description": "Use the owned local artwork; this setting also prevents users changing the desktop image.",
+            "omaUri": "./Vendor/MSFT/Personalization/DesktopImageUrl",
+            "value": "file:///C:/ProgramData/LeafIT/Branding/wallpaper.png"
+          }
+        ]
+      },
+      "assignmentPrerequisites": [
+        "Approve the exact payload and fresh object-write preview before unassigned tenant creation.",
+        "Implement and validate the owned brand package install/detect/uninstall, hashes and file permissions.",
+        "Verify actual pilot edition/build, enrollment, entitlements and noncompeting policy ownership.",
+        "Prove the local artwork is installed before separately approving device assignments.",
+        "Approve explicit pilot device membership, exclusions and a tested support/recovery path."
+      ],
+      "deviceAcceptanceChecks": [
+        "After the approved pilot assignment, verify DesktopImageStatus reports success.",
+        "Verify rendered wallpaper, user-choice enforcement and normal sign-in/application behavior after logon/reboot on the actual eligible pilot."
+      ],
+      "rollback": "Withdraw only the owned assignment/profile through an approved preview. Verify actual image behavior on a pilot before removing owned artwork; restoring a user's previous image is not guaranteed.",
+      "references": [
+        "https://learn.microsoft.com/graph/api/intune-deviceconfig-windows10customconfiguration-create?view=graph-rest-1.0",
+        "https://learn.microsoft.com/graph/api/resources/intune-deviceconfig-omasettingstring?view=graph-rest-1.0",
+        "https://learn.microsoft.com/windows/client-management/mdm/personalization-csp"
+      ]
+    }
+  ],
+  "deferredWork": [
+    "Separately framed lock-screen artwork and its exact native setting.",
+    "Native Win32 app content upload/create automation; the local package does not publish itself.",
+    "Native object-write preview/apply automation; no writer is implemented by this definition.",
+    "Assignments, enrollment and actual device acceptance."
+  ]
+}

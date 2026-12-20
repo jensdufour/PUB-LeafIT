@@ -2,6 +2,10 @@
   "schemaVersion": 1,
   "description": "Reviewed fictional CDX persona aliases. These are portable logical keys, not an exported tenant inventory. Actual domains and object IDs are resolved per target.",
   "pilotAlias": "AadiK",
+  "adOwnedAliases": [
+    "BabakS",
+    "AndreL"
+  ],
   "managedAliases": [
     "AadiK",
     "AndreL",

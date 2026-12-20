@@ -10,6 +10,7 @@ param namePrefix string
 param addressPrefix string
 param subnetPrefix string
 param workloadSubnetPrefix string = ''
+param connectSetupRdpPrivateIp string = ''
 param privateIps string[]
 param computerNames string[]
 param zones string[]
@@ -39,6 +40,7 @@ module domainControllers 'dc/resources.bicep' = {
     addressPrefix: addressPrefix
     subnetPrefix: subnetPrefix
     workloadSubnetPrefix: workloadSubnetPrefix
+    connectSetupRdpPrivateIp: connectSetupRdpPrivateIp
     privateIps: privateIps
     computerNames: computerNames
     zones: zones

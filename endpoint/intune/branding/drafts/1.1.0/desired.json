@@ -1,0 +1,85 @@
+{
+  "schemaVersion": 1,
+  "preparationState": "DraftUnassigned",
+  "tenantApplyAllowed": false,
+  "assignments": [],
+  "brandPackage": {
+    "key": "windows.branding.assets",
+    "name": "LeafIT-WIN-APP-BrandAssets-Corporate",
+    "version": "1.1.0",
+    "entryPoint": "endpoint/intune/branding/drafts/1.1.0/BrandAssets.ps1",
+    "installBehavior": "System",
+    "installCommand": "BrandAssets.cmd -Mode Install",
+    "uninstallCommand": "BrandAssets.cmd -Mode Uninstall",
+    "minimumSupportedWindowsRelease": "Windows11_24H2",
+    "applicableArchitectures": "x64",
+    "detectionScript": "BrandAssets.ps1",
+    "runDetectionAs32Bit": false,
+    "assignments": []
+  },
+  "assets": [
+    {
+      "fileName": "wallpaper.png",
+      "source": "branding/exports/windows/wallpaper.png",
+      "sha256": "4f8227bb63865e8bfc16723c6ac63dc24b8251e18fa05228eeef19aee0140ea1",
+      "destinationPath": "C:\\ProgramData\\LeafIT\\Branding\\wallpaper.png"
+    },
+    {
+      "fileName": "lock-screen.png",
+      "source": "branding/exports/windows/lock-screen.png",
+      "sha256": "1d318c5e67d03c2bb2336e2614f38b2bc14fa15d4e0856071b759cfa7f2c8e9f",
+      "destinationPath": "C:\\ProgramData\\LeafIT\\Branding\\lock-screen.png"
+    }
+  ],
+  "upgradeFrom": {
+    "package": "LeafIT.Windows.BrandAssets",
+    "version": "1.0.0",
+    "wallpaperSha256": "4f8227bb63865e8bfc16723c6ac63dc24b8251e18fa05228eeef19aee0140ea1",
+    "requireMatchingInstalledWallpaper": true,
+    "adoptExistingLockScreenFile": false
+  },
+  "policies": [
+    {
+      "key": "windows.branding.corporate",
+      "apiPath": "/v1.0/deviceManagement/deviceConfigurations",
+      "applicability": {
+        "scope": "Device",
+        "scenarios": ["CorporateWindows11SingleSession", "Windows365SingleSession"],
+        "editions": ["Enterprise", "Education"],
+        "excludedScenarios": ["Windows365Link", "AvdMultiSession", "PersonalWindows", "WindowsServer", "ProWithoutApprovedSpecialMode"]
+      },
+      "payload": {
+        "@odata.type": "#microsoft.graph.windows10CustomConfiguration",
+        "displayName": "LeafIT-WIN-CFG-Personalization-Corporate",
+        "description": "LeafIT source key: windows.branding.corporate. Version 1.1.0 local draft owns DesktopImageUrl and LockScreenImageUrl only. Corporate Windows 11 Enterprise/Education single-session, including eligible Cloud PCs. Excludes Link, multi-session and personal devices. Require verified two-image package delivery before separately approved device targeting.",
+        "omaSettings": [
+          {
+            "@odata.type": "#microsoft.graph.omaSettingString",
+            "displayName": "Corporate desktop image",
+            "description": "Use the owned local desktop artwork; prevents users changing the image.",
+            "omaUri": "./Vendor/MSFT/Personalization/DesktopImageUrl",
+            "value": "file:///C:/ProgramData/LeafIT/Branding/wallpaper.png"
+          },
+          {
+            "@odata.type": "#microsoft.graph.omaSettingString",
+            "displayName": "Corporate lock-screen image",
+            "description": "Use the separately framed owned lock-screen artwork; prevents users changing the image.",
+            "omaUri": "./Vendor/MSFT/Personalization/LockScreenImageUrl",
+            "value": "file:///C:/ProgramData/LeafIT/Branding/lock-screen.png"
+          }
+        ]
+      },
+      "references": [
+        "https://learn.microsoft.com/windows/client-management/mdm/personalization-csp",
+        "https://learn.microsoft.com/graph/api/intune-deviceconfig-windows10customconfiguration-update?view=graph-rest-1.0"
+      ]
+    }
+  ],
+  "remainingGates": [
+    "Validate the versioned two-image installer, detection, strict v1.0.0 migration and safe removal locally.",
+    "Review app content-version migration and readback support for both masked OMA values before promoting this draft to the active definition.",
+    "Obtain fresh definition/artifact/preview-bound write approval; the completed v1.0.0 receipt is not reusable.",
+    "Withdraw the owned personalization policy and verify actual image behavior before uninstalling its referenced files; previous user images are not automatically restored.",
+    "Keep assignments, enrollment, device acceptance and actual Windows rendering deferred until eligible pilots exist."
+  ]
+}

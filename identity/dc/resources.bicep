@@ -5,6 +5,7 @@ param namePrefix string
 param addressPrefix string
 param subnetPrefix string
 param workloadSubnetPrefix string = ''
+param connectSetupRdpPrivateIp string = ''
 
 @minLength(2)
 @maxLength(2)
@@ -36,6 +37,7 @@ module network '../network/resources.bicep' = {
     addressPrefix: addressPrefix
     subnetPrefix: subnetPrefix
     workloadSubnetPrefix: workloadSubnetPrefix
+    connectSetupRdpPrivateIp: connectSetupRdpPrivateIp
     privateIps: privateIps
     dnsStage: dnsStage
     tags: tags

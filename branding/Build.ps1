@@ -1,6 +1,6 @@
 #requires -Version 7.6
 [CmdletBinding()]
-param([switch]$CheckOnly)
+param([switch]$CheckOnly, [switch]$LockScreenOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -112,11 +112,12 @@ function Write-BrandText {
 }
 
 function Write-BrandPattern {
-    param([Drawing.Graphics]$Graphics, [int]$Width, [int]$Height, [switch]$WithLogo)
-    $Graphics.Clear([Drawing.ColorTranslator]::FromHtml($brand.palette.white))
+    param([Drawing.Graphics]$Graphics, [int]$Width, [int]$Height, [switch]$WithLogo, [switch]$LockScreen)
+    $Graphics.Clear([Drawing.ColorTranslator]::FromHtml($(if ($LockScreen) { $brand.palette.ink } else { $brand.palette.white })))
     $brushes = @{}
     foreach ($color in @('mist', 'green', 'blue', 'gold')) {
-        $brushes[$color] = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($brand.palette[$color]))
+        $hex = if ($LockScreen -and $color -eq 'mist') { $brand.palette.ink } else { $brand.palette[$color] }
+        $brushes[$color] = [Drawing.SolidBrush]::new([Drawing.ColorTranslator]::FromHtml($hex))
     }
     try {
         $Graphics.FillRectangle($brushes.mist, [single]($Width * 0.62), [single]0, [single]($Width * 0.38), [single]$Height)
@@ -133,7 +134,11 @@ function Write-BrandPattern {
             [Drawing.PointF]::new($Width * 0.91, $Height * 0.60), [Drawing.PointF]::new($Width * 0.78, $Height * 0.72)
         ))
         if ($WithLogo) {
-            Write-BrandLogo -Graphics $Graphics -Variant primary -Box ([Drawing.RectangleF]::new($Width * 0.05, $Height * 0.08, $Width * 0.23, $Height * 0.09))
+            if ($LockScreen) {
+                Write-BrandLogo -Graphics $Graphics -Variant reversed -Box ([Drawing.RectangleF]::new($Width * 0.70, $Height * 0.12, $Width * 0.13, $Height * 0.055))
+            } else {
+                Write-BrandLogo -Graphics $Graphics -Variant primary -Box ([Drawing.RectangleF]::new($Width * 0.05, $Height * 0.08, $Width * 0.23, $Height * 0.09))
+            }
         }
     } finally { foreach ($brush in $brushes.Values) { $brush.Dispose() } }
 }
@@ -217,9 +222,11 @@ try {
         @{ File = 'exports/collaboration/avatar.png'; Kind = 'avatar'; Variant = 'primary'; Width = 512; Height = 512; MaxBytes = 1000000 },
         @{ File = 'exports/collaboration/meeting-background.png'; Kind = 'pattern'; Variant = 'branded'; Width = 1920; Height = 1080; MaxBytes = 1000000 },
         @{ File = 'exports/windows/wallpaper.png'; Kind = 'pattern'; Variant = 'branded'; Width = 3840; Height = 2160; MaxBytes = 4000000 },
+        @{ File = 'exports/windows/lock-screen.png'; Kind = 'lockscreen'; Variant = 'reversed'; Width = 3840; Height = 2160; MaxBytes = 4000000 },
         @{ File = 'collateral/letterhead.svg'; Kind = 'letterhead'; Variant = 'primary'; Width = 794; Height = 1123; MaxBytes = 100000 },
         @{ File = 'brand-board.png'; Kind = 'board'; Variant = 'primary'; Width = 1600; Height = 1200; MaxBytes = 1000000 }
     )
+    if ($LockScreenOnly) { $assets = @($assets | Where-Object Kind -EQ 'lockscreen') }
 
     if (-not $CheckOnly) {
         foreach ($asset in $assets) {
@@ -245,6 +252,7 @@ try {
                 $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
                 switch ($asset.Kind) {
                     'pattern' { Write-BrandPattern -Graphics $graphics -Width $asset.Width -Height $asset.Height -WithLogo:($asset.Variant -eq 'branded') }
+                    'lockscreen' { Write-BrandPattern -Graphics $graphics -Width $asset.Width -Height $asset.Height -WithLogo -LockScreen }
                     'board' { Write-BrandBoard $graphics }
                     default {
                         $graphics.Clear($(if ($asset.Kind -eq 'avatar') { [Drawing.Color]::White } else { [Drawing.Color]::Transparent }))
@@ -257,7 +265,7 @@ try {
         }
     }
 
-    foreach ($pair in @(@('white', 'green'), @('white', 'blue'), @('ink', 'white'), @('ink', 'gold'))) {
+    foreach ($pair in @(@('white', 'green'), @('white', 'blue'), @('ink', 'white'), @('ink', 'gold'), @('white', 'ink'))) {
         $first = Get-Luminance $brand.palette[$pair[0]]
         $second = Get-Luminance $brand.palette[$pair[1]]
         if (([Math]::Max($first, $second) + 0.05) / ([Math]::Min($first, $second) + 0.05) -lt 4.5) { throw 'An approved text/background pairing fails WCAG AA contrast.' }
@@ -280,10 +288,38 @@ try {
                 }
                 if ($sampledColors.Count -lt 3) { throw ('Blank or incomplete raster asset: ' + $asset.File) }
                 if ($asset.Kind -in @('symbol', 'wordmark') -and $image.GetPixel(0, 0).A -ne 0) { throw ('Logo transparency was lost: ' + $asset.File) }
+                if ($asset.Kind -eq 'lockscreen') {
+                    $ink = [Drawing.ColorTranslator]::FromHtml($brand.palette.ink).ToArgb()
+                    foreach ($ratio in @((16.0 / 9), (16.0 / 10), (4.0 / 3))) {
+                        $cropWidth = [Math]::Min($image.Width, $image.Height * $ratio)
+                        $cropHeight = [Math]::Min($image.Height, $image.Width / $ratio)
+                        $cropLeft = ($image.Width - $cropWidth) / 2
+                        $cropTop = ($image.Height - $cropHeight) / 2
+                        if ($image.Width * 0.70 -lt $cropLeft + $cropWidth * 0.03 -or $image.Width * 0.83 -gt $cropLeft + $cropWidth * 0.97 -or $image.Height * 0.12 -lt $cropTop + $cropHeight * 0.03 -or $image.Height * 0.175 -gt $cropTop + $cropHeight * 0.97) { throw 'The lock-screen logo is not inside conservative landscape crop margins.' }
+                    }
+                    foreach ($zone in @(
+                        @{ Left = 0.28; Top = 0.03; Right = 0.67; Bottom = 0.25 },
+                        @{ Left = 0.30; Top = 0.28; Right = 0.67; Bottom = 0.82 },
+                        @{ Left = 0.04; Top = 0.62; Right = 0.55; Bottom = 0.94 }
+                    )) {
+                        for ($row = 0; $row -le 10; $row++) {
+                            for ($column = 0; $column -le 10; $column++) {
+                                $left = [int]($image.Width * ($zone.Left + ($zone.Right - $zone.Left) * $column / 10))
+                                $top = [int]($image.Height * ($zone.Top + ($zone.Bottom - $zone.Top) * $row / 10))
+                                if ($image.GetPixel($left, $top).ToArgb() -ne $ink) { throw 'Lock-screen artwork intrudes into a reserved overlay zone.' }
+                            }
+                        }
+                    }
+                    for ($row = 0; $row -lt 16; $row++) {
+                        for ($column = 0; $column -lt 16; $column++) {
+                            if ($image.GetPixel([int](($image.Width - 1) * $column / 15), [int](($image.Height - 1) * $row / 15)).A -ne 255) { throw 'The lock-screen draft must remain opaque.' }
+                        }
+                    }
+                }
             } finally { $image.Dispose() }
         }
     }
-    [pscustomobject]@{ Mode = if ($CheckOnly) { 'CheckOnly' } else { 'BuildAndCheck' }; AssetsValidated = $assets.Count; FontChecksumVerified = $true; OutlinedSvgLogos = $true; TextContrastAA = $true; TenantAccessRequired = $false }
+    [pscustomobject]@{ Mode = if ($CheckOnly) { 'CheckOnly' } else { 'BuildAndCheck' }; AssetsValidated = $assets.Count; FontChecksumVerified = $true; OutlinedSvgLogos = $true; TextContrastAA = $true; LockScreenOnly = $LockScreenOnly.IsPresent; TenantAccessRequired = $false }
 } finally {
     foreach ($path in $paths) { $path.Dispose() }
     $fonts.Dispose()
